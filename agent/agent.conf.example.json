@@ -1,0 +1,16 @@
+{
+  "monitor_url": "https://monitor.example.com",
+  "token": "PASTE-THE-TOKEN-SHOWN-WHEN-YOU-ADDED-THE-SERVER",
+  "role": "exitnode",
+  "interval": 60,
+  "services": "auto",
+  "extra_services": ["nginx.service"],
+  "containers": [],
+  "disks": "auto",
+  "beldexd_rpc": "auto",
+  "belnet": { "dns": "127.3.2.1", "iface": "exit0", "exit": true },
+  "http_checks": [
+    { "name": "explorer-local", "url": "http://127.0.0.1:8000/", "contains": "Height" }
+  ],
+  "tls_verify": true
+}

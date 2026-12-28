@@ -1,0 +1,63 @@
+{
+  "name": "beldex-ops-desktop",
+  "productName": "Beldex Ops Monitor",
+  "version": "1.2.0",
+  "description": "Desktop app for Beldex Ops Monitor: tray status and native alerts for masternodes, explorers and exit nodes.",
+  "main": "main.js",
+  "author": "Beldex Ops Monitor",
+  "license": "MIT",
+  "scripts": {
+    "start": "electron .",
+    "smoke": "electron . --smoke",
+    "dist": "electron-builder --publish never",
+    "dist:linux": "electron-builder --linux AppImage --publish never",
+    "dist:win": "electron-builder --win nsis --publish never",
+    "dist:mac": "electron-builder --mac dmg --publish never"
+  },
+  "devDependencies": {
+    "electron": "^45.7.0",
+    "electron-builder": "^26.18.0"
+  },
+  "build": {
+    "appId": "io.beldex.opsmonitor",
+    "productName": "Beldex Ops Monitor",
+    "artifactName": "Beldex-Ops-Monitor-${version}-${os}-${arch}.${ext}",
+    "files": [
+      "main.js",
+      "preload.js",
+      "setup.html",
+      "setup.js",
+      "setup-preload.js",
+      "icons/**"
+    ],
+    "directories": {
+      "output": "dist"
+    },
+    "linux": {
+      "target": [
+        "AppImage"
+      ],
+      "category": "Network",
+      "icon": "icons/icon-512.png",
+      "syncDesktopName": true
+    },
+    "win": {
+      "target": [
+        "nsis"
+      ],
+      "icon": "icons/icon-512.png"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true
+    },
+    "mac": {
+      "target": [
+        "dmg"
+      ],
+      "category": "public.app-category.utilities",
+      "icon": "icons/icon-512.png"
+    }
+  },
+  "desktopName": "beldex-ops-monitor.desktop"
+}

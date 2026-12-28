@@ -1,0 +1,44 @@
+# Monitor + Caddy (automatic Let's Encrypt HTTPS — required for Web Push and app install).
+# 1. cp .env.example .env  and fill it in
+# 2. point MONITOR_DOMAIN's DNS A record at this server, open ports 80/443
+# 3. docker compose up -d --build
+services:
+  monitor:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      TRUST_PROXY: "1"
+    volumes:
+      - monitor-data:/data
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    stop_grace_period: 20s
+    logging: &logging
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+    expose:
+      - "8787"
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    logging: *logging
+    depends_on:
+      - monitor
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      MONITOR_DOMAIN: ${MONITOR_DOMAIN}
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+
+volumes:
+  monitor-data:
+  caddy-data:
+  caddy-config:

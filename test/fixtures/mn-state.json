@@ -1,0 +1,112 @@
+{
+ "POS_votes": {
+  "missed": [],
+  "voted": [
+   [
+    5995689,
+    0
+   ],
+   [
+    5996039,
+    0
+   ],
+   [
+    5996404,
+    0
+   ],
+   [
+    5996877,
+    0
+   ],
+   [
+    5997061,
+    0
+   ],
+   [
+    5997806,
+    0
+   ],
+   [
+    5998059,
+    0
+   ],
+   [
+    5998332,
+    0
+   ]
+  ]
+ },
+ "active": true,
+ "belnet_version": [
+  0,
+  9,
+  8
+ ],
+ "checkpoint_votes": {
+  "missed": [],
+  "voted": [
+   5993765,
+   5994381,
+   5994457,
+   5994465,
+   5994781,
+   5997469,
+   5997889,
+   5998417
+  ]
+ },
+ "contributors": [
+  {
+   "address": "bxTESTOPERATORADDRESSxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+   "amount": 10000000000000,
+   "locked_contributions": [
+    {
+     "amount": 10000000000000,
+     "key_image": "efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
+     "key_image_pub_key": "1212121212121212121212121212121212121212121212121212121212121212"
+    }
+   ]
+  }
+ ],
+ "decommission_count": 66,
+ "earned_downtime_blocks": 5760,
+ "funded": true,
+ "last_decomm_reasons": {
+  "all": [
+   "uptime"
+  ]
+ },
+ "last_decommission_reason_consensus_all": 1,
+ "last_decommission_reason_consensus_any": 1,
+ "last_reward_block_height": 5996891,
+ "last_reward_transaction_index": 4294967295,
+ "last_uptime_proof": 1796850688,
+ "master_node_pubkey": "abababababababababababababababababababababababababababababababab",
+ "master_node_version": [
+  7,
+  0,
+  4
+ ],
+ "operator_address": "bxTESTOPERATORADDRESSxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+ "operator_fee": 1000000,
+ "portions_for_operator": 18446744073709551612,
+ "pubkey_ed25519": "abababababababababababababababababababababababababababababababab",
+ "pubkey_x25519": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+ "public_ip": "198.51.100.7",
+ "quorumnet_port": 19095,
+ "registration_height": 796198,
+ "registration_hf_version": 17,
+ "requested_unlock_height": 0,
+ "staking_requirement": 10000000000000,
+ "state_height": 5576332,
+ "storage_lmq_port": 29089,
+ "storage_port": 29090,
+ "storage_server_version": [
+  2,
+  4,
+  1
+ ],
+ "swarm": "bffffffffffffffe",
+ "swarm_id": "13835058055282163710",
+ "total_contributed": 10000000000000
+}

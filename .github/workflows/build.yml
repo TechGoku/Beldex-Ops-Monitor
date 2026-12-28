@@ -1,0 +1,78 @@
+# Tests the monitor and builds the desktop app for Windows, macOS and Linux.
+# Push a tag like v1.1.0 (or run it manually) and download the installers from the run's artifacts.
+name: build
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [18, 22, 24]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      - run: npm audit --omit=dev
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t bdxmon .
+      - name: Container starts read-only and reports healthy
+        run: |
+          docker run -d --name m --read-only --cap-drop ALL -v data:/data bdxmon
+          for i in $(seq 20); do docker exec m wget -qO- http://127.0.0.1:8787/healthz && exit 0; sleep 1; done
+          docker logs m; exit 1
+
+  desktop:
+    needs: [test, docker]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: --linux AppImage
+          - os: windows-latest
+            target: --win nsis
+          - os: macos-latest
+            target: --mac dmg
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: desktop
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      - run: npm ci
+      - run: npx electron-builder ${{ matrix.target }} --publish never
+        env:
+          # Unsigned builds. Add CSC_LINK / CSC_KEY_PASSWORD (and Apple notarisation
+          # secrets) here to sign them.
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ matrix.os }}
+          path: |
+            desktop/dist/*.AppImage
+            desktop/dist/*.exe
+            desktop/dist/*.dmg
+          if-no-files-found: error

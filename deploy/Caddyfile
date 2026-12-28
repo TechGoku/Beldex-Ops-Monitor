@@ -1,0 +1,10 @@
+{$MONITOR_DOMAIN} {
+	encode zstd gzip
+	header Strict-Transport-Security "max-age=31536000"
+	# internal endpoint; scrape it on the server itself
+	respond /metrics 404
+	reverse_proxy monitor:8787 {
+		# keep the live-update stream (SSE) unbuffered
+		flush_interval -1
+	}
+}

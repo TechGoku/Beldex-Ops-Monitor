@@ -1,0 +1,40 @@
+# Bare-metal install (behind nginx/Caddy for HTTPS):
+#   sudo useradd --system --home /var/lib/beldex-ops-monitor --shell /usr/sbin/nologin bdxmon
+#   sudo mkdir -p /var/lib/beldex-ops-monitor && sudo chown bdxmon: /var/lib/beldex-ops-monitor
+#   sudo cp -r . /opt/beldex-ops-monitor && cd /opt/beldex-ops-monitor && sudo npm ci --omit=dev
+#   sudo cp .env.example /etc/beldex-ops-monitor.env   # edit it; add DATA_DIR + HOST below
+#   sudo cp deploy/beldex-ops-monitor.service /etc/systemd/system/ && sudo systemctl enable --now beldex-ops-monitor
+[Unit]
+Description=Beldex Ops Monitor
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=bdxmon
+Group=bdxmon
+WorkingDirectory=/opt/beldex-ops-monitor
+EnvironmentFile=/etc/beldex-ops-monitor.env
+Environment=DATA_DIR=/var/lib/beldex-ops-monitor
+Environment=HOST=127.0.0.1
+Environment=PORT=8787
+Environment=TRUST_PROXY=1
+ExecStart=/usr/bin/env node src/server.js
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+UMask=0077
+TimeoutStopSec=20
+ReadWritePaths=/var/lib/beldex-ops-monitor
+
+[Install]
+WantedBy=multi-user.target
