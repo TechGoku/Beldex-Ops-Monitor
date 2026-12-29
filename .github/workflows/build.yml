@@ -1,7 +1,8 @@
 # Tests the monitor, checks the scripts and the container, and builds the apps:
 # the desktop app for Windows, macOS and Linux, and the Android debug APK (when android/ has a Gradle project).
 #
-# - Pull requests and manual runs: everything is built; download the installers from the run's artifacts.
+# - Pull requests, pushes to a release/ branch and manual runs: everything is built; download the
+#   installers from the run's artifacts. Nothing is published.
 # - Pushing a tag like v1.3.0 additionally publishes a GitHub release with the AppImage, the Windows
 #   installer, the macOS dmg, the APK and SHA256SUMS.txt. The notes are the top section of CHANGELOG.md.
 #   A tag with a hyphen (v1.3.0-rc.1) is published as a pre-release. Re-running the workflow for the
@@ -11,6 +12,7 @@ name: build
 on:
   push:
     tags: ['v*']
+    branches: ['release/**']
   workflow_dispatch:
   pull_request:
 
