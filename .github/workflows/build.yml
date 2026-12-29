@@ -33,7 +33,19 @@ jobs:
           node-version: ${{ matrix.node }}
           cache: npm
       - run: npm ci
-      - run: npm test
+      - name: Run the tests
+        run: |
+          set -o pipefail
+          node --test --test-reporter=tap test/*.test.js 2>&1 | tee "$RUNNER_TEMP/test.tap" | grep -E '^(not ok|# (tests|pass|fail|cancelled|skipped) )' || true
+          grep -q '^# fail 0$' "$RUNNER_TEMP/test.tap"
+      # Logs need a GitHub sign-in; annotations do not. Put the failing tests where anyone can read them.
+      - name: Show which tests failed
+        if: failure()
+        run: |
+          awk '/^not ok /{p=1} p{print} p && /^  \.\.\.$/{p=0}' "$RUNNER_TEMP/test.tap" | grep -vE '^ +(duration_ms|type):' | head -c 3800 > "$RUNNER_TEMP/failed.txt" || true
+          [ -s "$RUNNER_TEMP/failed.txt" ] || tail -c 3800 "$RUNNER_TEMP/test.tap" > "$RUNNER_TEMP/failed.txt"
+          msg=$(sed -e 's/%/%25/g' "$RUNNER_TEMP/failed.txt" | awk 'BEGIN{ORS="%0A"} {print}')
+          echo "::error title=Failing tests on Node $(node --version)::$msg"
       - run: npm audit --omit=dev
 
   scripts:
@@ -62,9 +74,13 @@ jobs:
       - run: docker build -t bdxmon .
       - name: Container starts read-only and reports healthy
         run: |
-          docker run -d --name m --read-only --cap-drop ALL -v data:/data bdxmon
+          note() { echo "::error title=$1::$(printf '%s' "$2" | tail -c 3800 | sed -e 's/%/%25/g' | awk 'BEGIN{ORS="%0A"} {print}')"; }
+          docker version --format 'Docker {{.Server.Version}}'
+          if ! out=$(docker run -d --name m --read-only --cap-drop ALL -v data:/data bdxmon 2>&1); then
+            note "The container could not be started" "$out"; exit 1
+          fi
           for i in $(seq 20); do docker exec m wget -qO- http://127.0.0.1:8787/healthz && exit 0; sleep 1; done
-          docker logs m; exit 1
+          note "The container did not report healthy" "$(docker inspect -f 'state={{.State.Status}} exit={{.State.ExitCode}} {{.State.Error}}' m 2>&1; docker logs m 2>&1)"; exit 1
       - name: Compose files and the proxy configuration are valid
         run: |
           cp .env.example .env
