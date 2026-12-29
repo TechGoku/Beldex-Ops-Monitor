@@ -1,4 +1,4 @@
-import { atomicToBdx, cmpVersion, fmtDuration, verStr, errMsg } from '../util.js';
+import { atomicToBdx, cmpVersion, fmtDuration, verStr, errMsg, redactUrl } from '../util.js';
 import { tcpProbe } from './tcp.js';
 
 export const PUBKEY_RE = /^[0-9a-f]{64}$/;
@@ -40,7 +40,7 @@ export async function fetchNetworkSnapshot(pool) {
   queue.forEach((s, i) => rewardQueue.set(s.master_node_pubkey, { pos: i, lastReward: s.last_reward_block_height }));
   return {
     fetchedAt: Date.now(),
-    endpoint,
+    endpoint: redactUrl(endpoint), // part of the state every signed-in user gets
     height: result.height,
     hardfork: result.hardfork ?? null,
     total: states.length,

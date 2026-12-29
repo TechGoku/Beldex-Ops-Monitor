@@ -1,9 +1,14 @@
 node_modules
 data
 .env
+.env.*
+backups
 .git
+.github
 test
 tools
 desktop
-.github
+android
+docs
+deploy
 **/__pycache__

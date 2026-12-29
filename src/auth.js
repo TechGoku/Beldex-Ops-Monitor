@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { randomToken, safeEqual, safeDecode } from './util.js';
 
 const SESSION_DAYS = 30;
+const MAX_REVOKED = 2000; // signed-out sessions remembered until they would have expired anyway
 export const COOKIE = 'bdxmon_session';
 
 export function hashPassword(pw) {
@@ -29,7 +30,7 @@ export class Auth {
     // undo a password that was changed in Settings since.
     if (adminPassword && !verifyPassword(adminPassword, a.envPasswordHash)) {
       if (!verifyPassword(adminPassword, a.passwordHash)) {
-        if (a.passwordHash) a.sessionSecret = randomToken(32); // sign out every device
+        if (a.passwordHash) { a.sessionSecret = randomToken(32); a.revoked = {}; } // sign out every device
         a.passwordHash = hashPassword(adminPassword);
         log.info('[auth] admin password set from ADMIN_PASSWORD');
       }
@@ -60,7 +61,36 @@ export class Auth {
   /** Invalidates every existing session (log out all devices). */
   rotateSecret() {
     this.store.auth.sessionSecret = randomToken(32);
+    this.store.auth.revoked = {}; // nothing signed with the old secret is valid any more
     this.store.saveConfig();
+  }
+
+  /** Payload ("v1.<exp>.<nonce>") of a correctly signed cookie, else null. */
+  payloadOf(value) {
+    if (!value || typeof value !== 'string') return null;
+    const i = value.lastIndexOf('.');
+    if (i < 0) return null;
+    const payload = value.slice(0, i);
+    return safeEqual(value.slice(i + 1), this.sign(payload)) ? payload : null;
+  }
+
+  /**
+   * Sign out one session: its cookie stays unusable even for someone who kept a copy.
+   * Sessions are stateless, so the server remembers the signed-out ones (nonce -> expiry).
+   */
+  revoke(value) {
+    const payload = this.payloadOf(value); // only real sessions, or anyone could fill the list
+    if (!payload) return false;
+    const [, exp, nonce] = payload.split('.');
+    const now = Date.now();
+    if (!nonce || !(Number(exp) > now)) return false;
+    const list = Object.entries(this.store.auth.revoked || {}).filter(([, e]) => e > now);
+    list.push([nonce, Number(exp)]);
+    // Over the cap, forget those that expire soonest.
+    list.sort((a, b) => b[1] - a[1]);
+    this.store.auth.revoked = Object.fromEntries(list.slice(0, MAX_REVOKED));
+    this.store.saveConfig();
+    return true;
   }
 
   sign(payload) {
@@ -88,14 +118,12 @@ export class Auth {
 
   /** Role of a valid session cookie, else null. */
   verify(value) {
-    if (!value) return null;
-    const i = value.lastIndexOf('.');
-    if (i < 0) return null;
-    const payload = value.slice(0, i);
-    const sig = value.slice(i + 1);
-    if (!safeEqual(sig, this.sign(payload))) return null;
-    const [v, exp] = payload.split('.');
+    const payload = this.payloadOf(value);
+    if (!payload) return null;
+    const [v, exp, nonce] = payload.split('.');
     if (!(Number(exp) > Date.now())) return null;
+    const revoked = this.store.auth.revoked;
+    if (revoked && Object.hasOwn(revoked, nonce)) return null;
     if (v === 'r1') return this.store.auth.viewerHash ? 'viewer' : null;
     return v === 'v1' ? 'admin' : null;
   }

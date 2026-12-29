@@ -1,6 +1,9 @@
 /* Beldex Ops Monitor service worker: app-shell cache + Web Push. */
-const CACHE = 'bdxmon-v5';
-const SHELL = ['/', '/index.html', '/app.js', '/charts.js', '/qr.js', '/importer.js', '/styles.css', '/manifest.webmanifest', '/icons/icon.svg', '/icons/icon-192.png'];
+const CACHE = 'bdxmon-v6';
+const SHELL = [
+  '/', '/index.html', '/styles.css', '/theme.js', '/app.js', '/core.js', '/ui.js', '/views.js', '/manage.js', '/settings.js', '/passkeys.js',
+  '/charts.js', '/qr.js', '/importer.js', '/manifest.webmanifest', '/icons/icon.svg', '/icons/icon-192.png',
+];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));

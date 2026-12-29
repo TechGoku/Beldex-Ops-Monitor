@@ -1,0 +1,13 @@
+# Copy to local.properties (git-ignored). Everything here is optional.
+
+# Where the Android SDK is installed (not needed when ANDROID_HOME is set).
+sdk.dir=/home/you/Android/Sdk
+
+# Build the app for ONE monitor (same as -PmonitorHost=… on the command line): the setup
+# screen is skipped and links to that host open in the app. Host name only, no https://.
+# monitorHost=monitor.example.com
+
+# A different applicationId lets two builds be installed side by side;
+# appName is the label under the launcher icon.
+# applicationId=io.beldex.opsmonitor.staging
+# appName=Beldex Ops (staging)

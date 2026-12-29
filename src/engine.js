@@ -3,11 +3,11 @@ import { checkMasternodes, fetchNetworkSnapshot, discoverMasternodes } from './c
 import { checkDaemon } from './checks/daemon.js';
 import { checkHttp } from './checks/http.js';
 import { checkTcp } from './checks/tcp.js';
-import { evaluateServer, silentAfterSec } from './checks/server.js';
+import { evaluateServer, sanitizeReport, silentAfterSec } from './checks/server.js';
 import { NETWORKS, thresholdsFor } from './store.js';
 import { SEV, errMsg, fmtDuration, mapLimit, httpRequest, dayKey, maintenanceEnd } from './util.js';
 import { recordDay, recordIncident, recordMetrics, recordReward, buildReport } from './records.js';
-import { escHtml } from './notify/index.js';
+import { escHtml, escMrkdwn } from './notify/index.js';
 
 export const SYSTEM_ID = '_system';
 const SYSTEM_TARGET = { id: SYSTEM_ID, type: 'system', name: 'Monitor' };
@@ -19,6 +19,25 @@ const SEND_CONCURRENCY = 4;
 const HISTORY_BUCKETS = 7 * 24 * 12; // 7 days of 5-minute buckets
 const SEV_LABEL = { crit: 'CRITICAL', warn: 'WARNING', info: 'INFO', ok: 'OK' };
 export const NET_LABEL = { mainnet: 'Mainnet', testnet: 'Testnet', devnet: 'Devnet' };
+const CHAT_ROOM = 3500; // Telegram refuses messages over 4096 characters, and then nothing is answered at all
+const clip = (s, n) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
+/** At most `max` whole lines that fit into `room` characters, then how many were left out. */
+function fitLines(lines, room, max) {
+  const out = [];
+  let used = 0;
+  for (const l of lines) {
+    if (out.length >= max || used + l.length + 1 > room) break;
+    out.push(l);
+    used += l.length + 1;
+  }
+  if (out.length < lines.length) out.push(`… and ${lines.length - out.length} more`);
+  return out;
+}
+// How each chat platform writes bold and italic, and what it needs escaped.
+const CHAT = {
+  telegram: { label: 'Telegram', b: (s) => `<b>${s}</b>`, i: (s) => `<i>${s}</i>`, esc: escHtml },
+  slack: { label: 'Slack', b: (s) => `*${s}*`, i: (s) => `_${s}_`, esc: escMrkdwn },
+};
 
 export function statusOf(problems, scope) {
   if (!problems.length) return scope === 'partial' ? 'unknown' : 'ok';
@@ -238,8 +257,13 @@ export class Engine {
     }
   }
 
-  async runCycle() {
-    if (this.running) return;
+  /** One cycle at a time: whoever asks while one is running waits for that one. */
+  runCycle() {
+    this.cycle ??= this.cycleOnce().finally(() => { this.cycle = null; });
+    return this.cycle;
+  }
+
+  async cycleOnce() {
     this.running = true;
     const started = Date.now();
     try {
@@ -331,10 +355,11 @@ export class Engine {
     return this.rt.results[t.id];
   }
 
+  /** Store and evaluate an agent report. Throws (and keeps the last good one) when it is unusable. */
   ingestReport(target, body) {
     const now = Date.now();
-    const report = { receivedAt: now, body };
-    const r = evaluateServer(target, report, this.ctx(now, 'mainnet')); // throws on malformed input
+    const report = { receivedAt: now, body: sanitizeReport(body) };
+    const r = evaluateServer(target, report, this.ctx(now, 'mainnet'));
     this.rt.reports[target.id] = report;
     this.processResult(target, r, now);
     this.flushOutbox().then(() => this.onUpdate());
@@ -624,9 +649,11 @@ export class Engine {
     return total ? ok / total : null;
   }
 
-  // ---------------------------------------------------------------- telegram
+  // ---------------------------------------------------------------- chat bots
 
-  telegramHandlers() {
+  /** What the chat bots can ask and do; one implementation, formatted per platform. */
+  chatHandlers(platform = 'telegram') {
+    const f = CHAT[platform];
     const counts = () => {
       const c = { ok: 0, info: 0, warn: 0, crit: 0, unknown: 0 };
       for (const t of this.store.targets) c[this.rt.results[t.id]?.status || 'unknown']++;
@@ -634,13 +661,14 @@ export class Engine {
     };
     const alertLines = () => Object.values(this.store.alerts)
       .sort((a, b) => (SEV[b.severity] - SEV[a.severity]) || a.since - b.since)
-      .map((a) => `${{ crit: '🔴', warn: '🟠', info: '🔵' }[a.severity] || '•'} <b>${escHtml(a.targetName)}</b>: ${escHtml(a.message)}${a.acked ? ' <i>(ack)</i>' : ''}`);
+      // Cut before escaping, so no entity or tag is ever cut in half.
+      .map((a) => `${{ crit: '🔴', warn: '🟠', info: '🔵' }[a.severity] || '•'} ${f.b(f.esc(clip(String(a.targetName), 60)))}: ${f.esc(clip(String(a.message), 300))}${a.acked ? ` ${f.i('(ack)')}` : ''}`);
     return {
       status: () => {
         const c = counts();
         const paused = this.store.settings.notify.pausedUntil > Date.now();
         const lines = [
-          `<b>Beldex Ops Monitor</b>${paused ? ' — <i>notifications paused</i>' : ''}`,
+          `${f.b('Beldex Ops Monitor')}${paused ? ` — ${f.i('notifications paused')}` : ''}`,
           `🟢 ${c.ok + c.info}  🟠 ${c.warn}  🔴 ${c.crit}${c.unknown ? `  ⚪ ${c.unknown}` : ''}  (${this.store.targets.length} targets)`,
           ...Object.entries(this.rt.refs).map(([n, r]) => {
             const sum = this.rt.networkSummaries[n];
@@ -648,19 +676,21 @@ export class Engine {
           }),
         ];
         const al = alertLines();
-        if (al.length) lines.push('', ...al.slice(0, 15));
+        if (al.length) lines.push('', ...fitLines(al, CHAT_ROOM - lines.join('\n').length, 15));
         return lines.join('\n');
       },
       alerts: () => {
         const al = alertLines();
-        return al.length ? al.slice(0, 30).join('\n') : '✅ No open alerts';
+        return al.length ? fitLines(al, CHAT_ROOM, 30).join('\n') : '✅ No open alerts';
       },
-      ackAll: () => `Acknowledged ${this.ackAll('telegram')} alert(s)`,
+      ackAll: () => `Acknowledged ${this.ackAll(platform)} alert(s)`,
+      /** One alert, as the buttons under a message do. False when it is no longer open. */
+      ack: (id, snoozeMin = 0) => this.ack(id, platform, snoozeMin),
       pause: (min) => {
-        const m = Math.min(Math.max(1, min), 7 * 24 * 60);
+        const m = Math.min(Math.max(1, Math.round(min)), 7 * 24 * 60);
         this.store.settings.notify.pausedUntil = Date.now() + m * 60000;
         this.store.saveConfig();
-        this.store.addEvent({ type: 'system', targetId: SYSTEM_ID, targetName: 'Monitor', severity: 'info', message: `Notifications paused for ${fmtDuration(m * 60)} via Telegram` });
+        this.store.addEvent({ type: 'system', targetId: SYSTEM_ID, targetName: 'Monitor', severity: 'info', message: `Notifications paused for ${fmtDuration(m * 60)} via ${f.label}` });
         this.onUpdate();
         return `⏸ Notifications paused for ${fmtDuration(m * 60)}`;
       },
@@ -671,6 +701,16 @@ export class Engine {
         return '▶️ Notifications resumed';
       },
       checkNow: () => this.runCycle(),
+      /** `cmd` turns a command name into what the user types on that platform. */
+      help: (cmd = (c) => `/${c}`) => [
+        f.b('Beldex Ops Monitor'),
+        ...[['status', 'overview'], ['alerts', 'open alerts'], ['ack', 'acknowledge all'], ['pause [min]', 'pause notifications'], ['resume', 'resume'], ['check', 'run checks now']]
+          .map(([c, what]) => `${cmd(c)} — ${what}`),
+      ].join('\n'),
     };
+  }
+
+  telegramHandlers() {
+    return this.chatHandlers('telegram');
   }
 }

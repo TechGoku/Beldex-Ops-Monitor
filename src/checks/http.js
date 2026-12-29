@@ -1,4 +1,6 @@
-import { httpRequest, errMsg } from '../util.js';
+import { httpRequest, errMsg, redactUrl } from '../util.js';
+
+const MAX_REDIRECTS = 5;
 
 // The live explorer renders `Height: <span class="topbar-price">5998462</span>`;
 // the repo template renders `<span class="bel-number">{{info.height}}</span>`.
@@ -34,14 +36,29 @@ function certProblems(cert, th, now) {
   return [];
 }
 
-/** Generic HTTP(S) check; explorers additionally compare their displayed height. */
+/**
+ * Generic HTTP(S) check; explorers additionally compare their displayed height.
+ * Redirects are followed (status, content, height and certificate are those of the page
+ * they lead to) unless a 3xx is exactly what the admin expects.
+ */
 export async function checkHttp(target, ctx) {
   const th = ctx.th;
   const isExplorer = target.type === 'explorer';
+  const expected = Number(target.expectStatus) || null;
+  const follow = !(expected >= 300 && expected < 400);
   let res;
   try {
-    res = await httpRequest(target.url, { timeoutMs: 15000, insecure: !!target.insecure });
+    res = await httpRequest(target.url, { timeoutMs: 15000, insecure: !!target.insecure, maxRedirects: follow ? MAX_REDIRECTS : 0 });
   } catch (e) {
+    if (e.redirect) {
+      return {
+        scope: 'full',
+        problems: [{ key: 'redirect', severity: 'crit', message: e.message }],
+        events: [],
+        data: { error: e.message },
+        summary: /loop/i.test(e.message) ? 'Redirect loop' : 'Bad redirect',
+      };
+    }
     return {
       scope: 'full',
       problems: [{ key: 'unreachable', severity: 'crit', message: `Not reachable — ${errMsg(e)}` }],
@@ -52,8 +69,8 @@ export async function checkHttp(target, ctx) {
   }
 
   const problems = [];
-  const data = { status: res.status, ms: res.ms, cert: res.cert };
-  const expected = Number(target.expectStatus) || null;
+  // The address may carry credentials and viewers see this: keep them out.
+  const data = { status: res.status, ms: res.ms, cert: res.cert, redirects: res.redirects, finalUrl: redactUrl(res.url) };
   const okStatus = expected ? res.status === expected : res.status >= 200 && res.status < 400;
   if (!okStatus) {
     problems.push({ key: 'status', severity: 'crit', message: `HTTP ${res.status}${expected ? ` (expected ${expected})` : ''}` });
@@ -70,6 +87,7 @@ export async function checkHttp(target, ctx) {
   }
 
   let summary = `HTTP ${res.status} · ${res.ms} ms`;
+  if (res.redirects) summary += ` · ${res.redirects} redirect${res.redirects > 1 ? 's' : ''}`;
   if (isExplorer && okStatus) {
     const h = extractHeight(res.body, target.heightRegex);
     data.height = h;

@@ -12,5 +12,6 @@ if (cmd !== 'set-password' || !pw || pw.length < 10) {
 const store = new Store(config.dataDir);
 store.auth.passwordHash = hashPassword(pw);
 store.auth.sessionSecret = randomToken(32); // log out every device
+store.auth.revoked = {}; // the list of signed-out sessions belonged to the old secret
 store.flushConfig();
 console.log(`Password updated in ${store.configFile}. (Run this while the monitor is stopped, then start it.)`);

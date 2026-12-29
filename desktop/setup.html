@@ -3,34 +3,143 @@
 <head>
   <meta charset="utf-8">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'">
+  <meta name="color-scheme" content="light dark">
   <title>Connect to your monitor</title>
   <style>
-    body { margin: 0; font: 15px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, Ubuntu, sans-serif; background: #191919; color: #efefef; }
-    main { padding: 28px 32px; }
-    img { width: 52px; height: 52px; border-radius: 12px; }
-    h1 { font-size: 20px; margin: 12px 0 4px; }
-    p { color: #9c9c9c; margin: 0 0 16px; font-size: 14px; }
-    label { display: block; font-size: 13px; color: #9c9c9c; margin-bottom: 4px; }
-    input { width: 100%; box-sizing: border-box; padding: 9px 11px; border-radius: 8px; border: 1px solid #2e2e2e; background: #232323; color: #efefef; font: inherit; }
-    input:focus { outline: 2px solid #338ced; }
-    button { margin-top: 14px; width: 100%; padding: 9px; border-radius: 8px; border: 0; background: #efefef; color: #191919; font: inherit; font-weight: 600; cursor: pointer; }
-    button:disabled { opacity: .6; }
-    .error { color: #eb6263; font-size: 13px; margin-top: 10px; min-height: 18px; }
-    .hint { font-size: 12px; color: #9c9c9c; margin-top: 14px; }
+    :root {
+      color-scheme: light dark;
+      --bg: #f5f5f7;
+      --field: #ffffff;
+      --text: #1d1d1f;
+      --text-2: #6e6e73;
+      --border: #d2d2d7;
+      --border-strong: #b8b8be;
+      --accent: #0a7d1c;
+      --accent-hover: #086c18;
+      --accent-text: #ffffff;
+      --ring: rgba(10, 125, 28, .32);
+      --error: #c4001a;
+      --error-ring: rgba(196, 0, 26, .22);
+      --warn-bg: #fff6e0;
+      --warn-border: #f0cf7a;
+      --warn-text: #5c4300;
+      --warn-icon: #b06a00;
+      --shadow: 0 1px 2px rgba(0, 0, 0, .05);
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #1c1c1e;
+        --field: #2c2c2e;
+        --text: #f5f5f7;
+        --text-2: #a1a1a6;
+        --border: #3a3a3c;
+        --border-strong: #545458;
+        --accent: #30d158;
+        --accent-hover: #4cd96d;
+        --accent-text: #04210b;
+        --ring: rgba(48, 209, 88, .38);
+        --error: #ff6961;
+        --error-ring: rgba(255, 105, 97, .28);
+        --warn-bg: rgba(255, 159, 10, .13);
+        --warn-border: rgba(255, 159, 10, .42);
+        --warn-text: #ffdca3;
+        --warn-icon: #ffb340;
+        --shadow: none;
+      }
+      img.app-icon { box-shadow: 0 0 0 1px rgba(255, 255, 255, .14), 0 6px 16px rgba(0, 0, 0, .4); }
+    }
+    * { box-sizing: border-box; }
+    html, body { height: 100%; margin: 0; }
+    body {
+      font: 15px/1.47 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable Text", "Segoe UI", system-ui, Roboto, Ubuntu, Cantarell, "Helvetica Neue", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      -webkit-font-smoothing: antialiased;
+      overflow-y: auto;
+      user-select: none;
+      cursor: default;
+    }
+    main { min-height: 100%; display: flex; flex-direction: column; padding: 36px 40px 28px; }
+    .app-icon { width: 64px; height: 64px; border-radius: 15px; box-shadow: 0 6px 16px rgba(0, 0, 0, .16), 0 0 0 .5px rgba(0, 0, 0, .12); }
+    h1 { font-size: 24px; line-height: 1.2; font-weight: 650; letter-spacing: -.02em; margin: 22px 0 8px; }
+    .lede { color: var(--text-2); margin: 0 0 26px; }
+    label[for="server"] { display: block; font-size: 13px; font-weight: 600; margin-bottom: 7px; }
+    input[type="text"] {
+      width: 100%; height: 44px; padding: 0 14px; border-radius: 12px;
+      border: 1px solid var(--border); background: var(--field); color: var(--text);
+      font: inherit; box-shadow: var(--shadow); user-select: text; cursor: text;
+      transition: border-color .15s ease, box-shadow .15s ease;
+    }
+    input[type="text"]::placeholder { color: var(--text-2); opacity: .75; }
+    input[type="text"]:hover { border-color: var(--border-strong); }
+    input[type="text"]:focus-visible { outline: none; border-color: var(--accent); box-shadow: 0 0 0 4px var(--ring); }
+    input[type="text"][aria-invalid="true"] { border-color: var(--error); }
+    input[type="text"][aria-invalid="true"]:focus-visible { box-shadow: 0 0 0 4px var(--error-ring); }
+    input[type="text"]:read-only { color: var(--text-2); }
+
+    .message { display: flex; gap: 8px; align-items: flex-start; margin: 10px 2px 0; font-size: 13px; line-height: 1.4; color: var(--error); user-select: text; cursor: text; }
+    .message svg { flex: none; width: 16px; height: 16px; margin-top: 1px; }
+
+    .notice {
+      display: flex; gap: 12px; margin-top: 16px; padding: 14px 16px; border-radius: 12px;
+      background: var(--warn-bg); border: 1px solid var(--warn-border); color: var(--warn-text);
+      font-size: 13px; line-height: 1.45;
+    }
+    .notice > svg { flex: none; width: 20px; height: 20px; color: var(--warn-icon); margin-top: 1px; }
+    .notice h2 { font-size: 14px; font-weight: 650; margin: 0 0 4px; }
+    .notice p { margin: 0; }
+    .notice .host { font-weight: 600; overflow-wrap: anywhere; user-select: text; }
+    .check { display: flex; gap: 9px; align-items: center; margin-top: 12px; font-weight: 600; cursor: pointer; }
+    .check input { flex: none; width: 18px; height: 18px; margin: 0; accent-color: var(--warn-icon); cursor: pointer; border-radius: 5px; }
+    .check input:focus-visible { outline: 3px solid var(--ring); outline-offset: 2px; }
+
+    button {
+      position: relative; margin-top: 20px; width: 100%; height: 44px; padding: 0 16px; border: 0; border-radius: 12px;
+      background: var(--accent); color: var(--accent-text); font: inherit; font-weight: 600; cursor: pointer;
+      transition: background-color .15s ease, opacity .15s ease, transform .08s ease;
+    }
+    button:hover:not(:disabled) { background: var(--accent-hover); }
+    button:active:not(:disabled) { transform: scale(.985); }
+    button:focus-visible { outline: none; box-shadow: 0 0 0 2px var(--bg), 0 0 0 5px var(--ring); }
+    button:disabled { opacity: .45; cursor: default; }
+    button[aria-busy="true"] { opacity: .8; }
+    button[aria-busy="true"]::before {
+      content: ""; display: inline-block; width: 14px; height: 14px; margin-right: 9px; vertical-align: -2px;
+      border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: spin .7s linear infinite;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+
+    .hint { margin: auto 0 0; padding-top: 24px; font-size: 12.5px; line-height: 1.45; color: var(--text-2); text-align: center; }
+    [hidden] { display: none !important; }
+    @media (prefers-reduced-motion: reduce) {
+      * { transition: none !important; }
+      button[aria-busy="true"]::before { animation-duration: 1.6s; }
+    }
   </style>
 </head>
 <body>
   <main>
-    <img src="icons/icon-512.png" alt="">
-    <h1>Connect to your Beldex Ops Monitor</h1>
-    <p>Enter the address of the monitor you deployed. You sign in on the next screen.</p>
-    <form id="f">
+    <img class="app-icon" src="icons/icon-512.png" alt="" width="64" height="64">
+    <h1>Connect to your monitor</h1>
+    <p class="lede">Enter the address of your Beldex Ops Monitor. You sign in on the next screen.</p>
+    <form id="f" novalidate>
       <label for="server">Monitor address</label>
-      <input id="server" placeholder="https://monitor.example.com" autocomplete="url" required autofocus>
+      <input id="server" type="text" inputmode="url" placeholder="https://monitor.example.com" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="err" autofocus>
+      <div class="message" id="err" role="alert" hidden>
+        <svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="7" stroke="currentColor" stroke-width="1.5"/><path d="M8 4.5v4.2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><circle cx="8" cy="11.3" r=".95" fill="currentColor"/></svg>
+        <span id="err-text"></span>
+      </div>
+      <div class="notice" id="http-warning" role="group" aria-labelledby="http-title" hidden>
+        <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M10 2.6 18.2 16.5a.6.6 0 0 1-.52.9H2.32a.6.6 0 0 1-.52-.9L10 2.6Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M10 8v4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><circle cx="10" cy="14.4" r=".95" fill="currentColor"/></svg>
+        <div>
+          <h2 id="http-title">This connection is not encrypted</h2>
+          <p><span class="host" id="http-host"></span> uses plain HTTP. Your admin password and everything you view would cross the network unprotected, where others can read or change it. Use the monitor's <b>https://</b> address if it has one.</p>
+          <label class="check"><input type="checkbox" id="http-ok"> Connect anyway — I understand the risk</label>
+        </div>
+      </div>
       <button id="go" type="submit">Connect</button>
-      <div class="error" id="err" role="alert"></div>
     </form>
-    <div class="hint">Alerts appear as desktop notifications and the tray icon turns orange or red when something needs attention — even with the window closed.</div>
+    <p class="hint" id="hint">Alerts arrive as desktop notifications, and the tray icon turns orange or red when something needs attention — even with this window closed.</p>
   </main>
   <script src="setup.js"></script>
 </body>

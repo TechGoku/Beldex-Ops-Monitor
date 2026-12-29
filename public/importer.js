@@ -101,3 +101,15 @@ server,Exit-01,,,,,,exitnode,Frankfurt
 tcp,SS port,,,,203.0.113.5,22021,,
 `;
 
+
+/** An encrypted full backup (format 2) as parsed JSON, or null for anything else. Never throws. */
+export function encryptedBackup(text) {
+  const s = String(text || '').trim();
+  if (!s.startsWith('{')) return null;
+  try {
+    const doc = JSON.parse(s);
+    return doc && typeof doc === 'object' && doc.encrypted === true && doc.format === 2 ? doc : null;
+  } catch {
+    return null;
+  }
+}

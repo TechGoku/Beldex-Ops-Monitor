@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { backfillDaily } from './records.js';
+import { redactUrl } from './util.js';
 
 export const NETWORKS = ['mainnet', 'testnet', 'devnet'];
 
@@ -84,6 +85,8 @@ export const DEFAULT_SETTINGS = {
     desktop: { enabled: true }, // desktop app (and open dashboards) via the live stream
     ntfy: { enabled: false, server: 'https://ntfy.sh', topic: '', token: '' },
     telegram: { enabled: false, botToken: '', chatId: '', commands: true },
+    // Slack app: bot token to post, signing secret to verify slash commands and buttons.
+    slack: { enabled: false, botToken: '', channel: '', signingSecret: '', commands: true },
     webhook: { enabled: false, url: '', format: 'discord' },
     dailySummary: { enabled: false, time: '09:00' },
   },
@@ -215,6 +218,16 @@ export class Store {
     this._timers = {}; // file -> { timer, at }
     this.saveErrors = {}; // file -> message, while the last write failed
     this.pruneOrphans();
+    this.scrubCredentials();
+  }
+
+  /** Up to v1.2 an RPC error could carry the endpoint's user:password into saved messages. */
+  scrubCredentials() {
+    for (const m of [...this.events, ...Object.values(this.alerts)]) if (typeof m.message === 'string') m.message = redactUrl(m.message);
+    for (const r of Object.values(this.runtime.results || {})) {
+      if (typeof r?.error === 'string') r.error = redactUrl(r.error);
+      for (const p of Array.isArray(r?.problems) ? r.problems : []) if (typeof p?.message === 'string') p.message = redactUrl(p.message);
+    }
   }
 
   /** Drop state of targets that no longer exist (an alert without a target could never clear). */

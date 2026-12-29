@@ -1,5 +1,11 @@
-# Tests the monitor and builds the desktop app for Windows, macOS and Linux.
-# Push a tag like v1.1.0 (or run it manually) and download the installers from the run's artifacts.
+# Tests the monitor, checks the scripts and the container, and builds the apps:
+# the desktop app for Windows, macOS and Linux, and the Android debug APK (when android/ has a Gradle project).
+#
+# - Pull requests and manual runs: everything is built; download the installers from the run's artifacts.
+# - Pushing a tag like v1.3.0 additionally publishes a GitHub release with the AppImage, the Windows
+#   installer, the macOS dmg, the APK and SHA256SUMS.txt. The notes are the top section of CHANGELOG.md.
+#   A tag with a hyphen (v1.3.0-rc.1) is published as a pre-release. Re-running the workflow for the
+#   same tag replaces the files of the existing release instead of failing.
 name: build
 
 on:
@@ -17,7 +23,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        node: [18, 22, 24]
+        node: [18, 20, 22, 24]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -27,6 +33,25 @@ jobs:
       - run: npm ci
       - run: npm test
       - run: npm audit --omit=dev
+
+  scripts:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Shell scripts parse
+        run: |
+          for f in agent/install-agent.sh deploy/*.sh; do
+            echo "bash -n $f"
+            bash -n "$f"
+          done
+      - name: Agent compiles on the runner's Python
+        run: python3 -m py_compile agent/beldex-agent.py
+      - name: Agent runs on Python 3.6 (the oldest it supports)
+        run: |
+          printf '{"services": [], "beldexd_rpc": [], "belnet": null}' > "$RUNNER_TEMP/agent.json"
+          docker run --rm -v "$PWD/agent:/agent:ro" -v "$RUNNER_TEMP/agent.json:/agent.json:ro" python:3.6-alpine \
+            python3 -B /agent/beldex-agent.py --config /agent.json --print > "$RUNNER_TEMP/report.json"
+          python3 -c "import json, sys; r = json.load(open(sys.argv[1])); assert r['agent_version'] and 'host' in r, r; print('agent', r['agent_version'], 'report ok on Python 3.6')" "$RUNNER_TEMP/report.json"
 
   docker:
     runs-on: ubuntu-latest
@@ -38,9 +63,17 @@ jobs:
           docker run -d --name m --read-only --cap-drop ALL -v data:/data bdxmon
           for i in $(seq 20); do docker exec m wget -qO- http://127.0.0.1:8787/healthz && exit 0; sleep 1; done
           docker logs m; exit 1
+      - name: Compose files and the proxy configuration are valid
+        run: |
+          cp .env.example .env
+          docker compose config --quiet
+          docker compose -f docker-compose.yml -f deploy/docker-compose.local.yml config --quiet
+          docker run --rm caddy:2 caddy version
+          docker run --rm -e MONITOR_DOMAIN=monitor.example.com -v "$PWD/deploy/Caddyfile:/etc/caddy/Caddyfile:ro" caddy:2 \
+            caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
 
   desktop:
-    needs: [test, docker]
+    needs: [test, scripts, docker]
     strategy:
       fail-fast: false
       matrix:
@@ -63,6 +96,14 @@ jobs:
           cache: npm
           cache-dependency-path: desktop/package-lock.json
       - run: npm ci
+      # What ships: the packaged app has no runtime dependencies, so this must stay clean.
+      - name: Audit what ships in the app
+        run: npm audit --omit=dev --audit-level=high
+      # Build tooling (electron-builder and friends) is reported but does not fail the build:
+      # its advisories are fixed upstream on their own schedule.
+      - name: Audit the build tooling (informational)
+        run: npm audit --audit-level=high
+        continue-on-error: true
       - run: npx electron-builder ${{ matrix.target }} --publish never
         env:
           # Unsigned builds. Add CSC_LINK / CSC_KEY_PASSWORD (and Apple notarisation
@@ -76,3 +117,83 @@ jobs:
             desktop/dist/*.exe
             desktop/dist/*.dmg
           if-no-files-found: error
+
+  android:
+    needs: [test]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # The Android project is optional: without android/gradlew this job passes without building.
+      - name: Is there an Android project?
+        id: project
+        run: |
+          if [ -f android/gradlew ]; then echo "present=true" >> "$GITHUB_OUTPUT"; else echo "No android/gradlew - nothing to build."; fi
+      - uses: actions/setup-java@v4
+        if: steps.project.outputs.present == 'true'
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+          cache-dependency-path: |
+            android/**/*.gradle*
+            android/gradle/wrapper/gradle-wrapper.properties
+      - name: Build the debug APK
+        if: steps.project.outputs.present == 'true'
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon assembleDebug
+      - uses: actions/upload-artifact@v4
+        if: steps.project.outputs.present == 'true'
+        with:
+          name: android-debug-apk
+          path: android/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+
+  release:
+    # Tags only. A skipped Android job does not hold the release back; a failed one does.
+    if: >-
+      always() && startsWith(github.ref, 'refs/tags/v')
+      && needs.test.result == 'success' && needs.scripts.result == 'success'
+      && needs.docker.result == 'success' && needs.desktop.result == 'success'
+      && (needs.android.result == 'success' || needs.android.result == 'skipped')
+    needs: [test, scripts, docker, desktop, android]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Publish the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          tag="$GITHUB_REF_NAME"
+          version="${tag#v}"
+
+          mkdir release
+          for f in artifacts/*.AppImage artifacts/*.exe artifacts/*.dmg; do cp "$f" release/; done
+          apks=(artifacts/*.apk)
+          if (( ${#apks[@]} )); then cp "${apks[0]}" "release/Beldex-Ops-Monitor-${version}-android-debug.apk"; fi
+          files=(release/*)
+          if (( ${#files[@]} == 0 )); then echo "No build artifacts were downloaded." >&2; exit 1; fi
+          (cd release && sha256sum -- * > SHA256SUMS.txt && cat SHA256SUMS.txt)
+
+          # Notes: the top section of CHANGELOG.md (first "## " heading up to the next one).
+          awk '/^## /{n++} n==1' CHANGELOG.md > notes.md 2>/dev/null || true
+          if grep -q '[^[:space:]]' notes.md 2>/dev/null; then notes=(--notes-file notes.md); else notes=(--generate-notes); fi
+
+          kind=()
+          if [[ "$tag" == *-* ]]; then kind=(--prerelease); fi
+
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release $tag exists: replacing its files."
+            gh release upload "$tag" release/* --clobber
+          else
+            gh release create "$tag" --title "Beldex Ops Monitor ${version}" "${notes[@]}" --verify-tag "${kind[@]}" release/*
+          fi

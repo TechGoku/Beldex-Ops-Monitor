@@ -2,22 +2,26 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { config } from './config.js';
+import { config, androidPackageName, androidFingerprints } from './config.js';
 import { Store, NETWORKS } from './store.js';
 import { Auth, COOKIE, parseCookies } from './auth.js';
 import { Engine, SYSTEM_ID } from './engine.js';
-import { Notifier, TelegramCommands } from './notify/index.js';
+import { Notifier, TelegramCommands, SlackCommands } from './notify/index.js';
 import { PUBKEY_RE } from './checks/masternode.js';
 import { NET_LABEL } from './engine.js';
 import { StateDelta } from './delta.js';
 import { renderMetrics } from './metrics.js';
-import { uid, randomToken, sha256, safeEqual, clampInt, errMsg, safeDecode, maintenanceEnd } from './util.js';
+import { VERSION, uid, randomToken, sha256, safeEqual, clampInt, errMsg, safeDecode, maintenanceEnd, redactUrl } from './util.js';
 import { buildReport, metricSeries, publicStatus, reportCsv } from './records.js';
+import { encryptBackup, decryptBackup, BackupError } from './backup.js';
+import { ChallengeStore, registrationOptions, verifyRegistration, authenticationOptions, verifyAuthentication } from './webauthn.js';
 
-const VERSION = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 const NETWORK_TYPES = new Set(['masternode', 'daemon', 'explorer']);
 const EXPORT_FIELDS = ['type', 'name', 'network', 'pubkey', 'url', 'host', 'port', 'role', 'notes', 'probePorts', 'expectStatus', 'contains', 'heightRegex', 'insecure', 'muted', 'tags', 'public', 'schedule'];
 const TYPES = ['masternode', 'daemon', 'explorer', 'http', 'tcp', 'server'];
+const MAX_PASSKEYS = 20;
+const PASSKEY_SETUP = 'Set PUBLIC_URL (https) to use fingerprint or Face ID sign-in';
+const PASSKEY_FAILED = 'Fingerprint / Face ID sign-in failed';
 const ROLES = ['masternode', 'exitnode', 'explorer', 'server'];
 const MIME = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
@@ -234,6 +238,15 @@ function cleanSettings(input, current) {
       if (n.telegram.botToken != null) o.telegram.botToken = str(n.telegram.botToken, 100, 'telegram.botToken', { pattern: /^\d+:[A-Za-z0-9_-]+$/ });
       if (n.telegram.chatId != null) o.telegram.chatId = str(n.telegram.chatId, 32, 'telegram.chatId', { pattern: /^-?\d+$/ });
     }
+    if (n.slack) {
+      o.slack = {};
+      if (n.slack.enabled != null) o.slack.enabled = !!n.slack.enabled;
+      if (n.slack.commands != null) o.slack.commands = !!n.slack.commands;
+      if (n.slack.botToken != null) o.slack.botToken = str(n.slack.botToken, 200, 'slack.botToken', { pattern: /^xox[bp]-[A-Za-z0-9-]+$/ });
+      // A channel ID (C…, G…, D…) or "#name". Commands are tied to the channel most reliably with an ID.
+      if (n.slack.channel != null) o.slack.channel = str(n.slack.channel, 81, 'slack.channel', { pattern: /^(?:[CGD][A-Z0-9]{6,20}|#[a-z0-9._-]{1,80})$/ });
+      if (n.slack.signingSecret != null) o.slack.signingSecret = str(n.slack.signingSecret, 64, 'slack.signingSecret', { pattern: /^[a-f0-9]{16,64}$/i });
+    }
     if (n.webhook) {
       o.webhook = {};
       if (n.webhook.enabled != null) o.webhook.enabled = !!n.webhook.enabled;
@@ -252,6 +265,8 @@ function redactSettings(s) {
   const n = c.notify;
   n.ntfy.tokenSet = !!n.ntfy.token; n.ntfy.token = '';
   n.telegram.botTokenSet = !!n.telegram.botToken; n.telegram.botToken = '';
+  n.slack.botTokenSet = !!n.slack.botToken; n.slack.botToken = '';
+  n.slack.signingSecretSet = !!n.slack.signingSecret; n.slack.signingSecret = '';
   n.webhook.urlSet = !!n.webhook.url;
   n.webhook.urlHint = n.webhook.url ? `${n.webhook.url.slice(0, 30)}…` : '';
   n.webhook.url = '';
@@ -276,15 +291,87 @@ function exportDoc(store) {
   };
 }
 
+const SECRET_FIELDS = [['ntfy', 'token'], ['telegram', 'botToken'], ['slack', 'botToken'], ['slack', 'signingSecret'], ['webhook', 'url']];
+
+/** Everything needed to rebuild this monitor elsewhere, secrets included. Only ever leaves encrypted. */
+function backupDoc(store) {
+  return {
+    // With the agent token hashes, so installed agents keep reporting to the restored monitor.
+    targets: store.targets.map((t) => Object.fromEntries([...EXPORT_FIELDS, 'tokenHash'].filter((k) => t[k] !== undefined && t[k] !== null && t[k] !== '').map((k) => [k, t[k]]))),
+    settings: store.settings,
+    vapid: store.vapid,
+    pushSubscriptions: store.pushSubscriptions,
+    // Not the sign-in: the monitor a backup is restored into keeps its own passwords and sessions.
+  };
+}
+
+/**
+ * Settings from a backup as a validated patch. A backup is untrusted input even when it
+ * decrypts, and may come from another version: each part is checked on its own, so one
+ * value that is no longer valid does not cost the rest.
+ */
+function settingsFromBackup(input, current, { keepSecrets = false } = {}) {
+  const patch = {};
+  const errors = [];
+  const isObj = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
+  const parts = [];
+  if (isObj(input)) {
+    for (const [net, v] of Object.entries(isObj(input.networks) ? input.networks : {})) parts.push([`networks.${net}`, { networks: { [net]: v } }]);
+    for (const k of ['intervals', 'thresholds', 'statusPage']) if (isObj(input[k])) parts.push([k, { [k]: input[k] }]);
+    for (const [k, v] of Object.entries(isObj(input.notify) ? input.notify : {})) parts.push([`notify.${k}`, { notify: { [k]: v } }]);
+  }
+  for (const [name, part] of parts) {
+    try {
+      const clean = cleanSettings(part, current);
+      for (const [k, v] of Object.entries(clean)) patch[k] = { ...patch[k], ...v };
+    } catch (e) {
+      errors.push({ index: -1, name: `settings: ${name}`, error: e.message });
+    }
+  }
+  const n = patch.notify || {};
+  // Merging adds to what is here: a channel that was not set up in the backup does not wipe this monitor's.
+  if (keepSecrets) for (const [ch, field] of SECRET_FIELDS) if (n[ch]?.[field] === '') delete n[ch][field];
+  const channels = [...new Set(SECRET_FIELDS.filter(([ch, field]) => n[ch]?.[field]).map(([ch]) => ch))];
+  return { patch, errors, channels };
+}
+
+/** Push keys and devices from a backup, or null when they are not usable. */
+function pushFromBackup(doc) {
+  const b64 = (v, bytes) => typeof v === 'string' && /^[A-Za-z0-9_-]+$/.test(v) && Buffer.from(v, 'base64url').length === bytes;
+  if (!b64(doc.vapid?.publicKey, 65) || !b64(doc.vapid?.privateKey, 32)) return null;
+  const subs = [];
+  for (const s of (Array.isArray(doc.pushSubscriptions) ? doc.pushSubscriptions : []).slice(0, 50)) {
+    try {
+      const endpoint = httpUrl(s?.endpoint, 'endpoint');
+      if (!endpoint.startsWith('https://') || subs.some((x) => x.endpoint === endpoint)) continue;
+      const key = (v, max, field) => str(v, max, field, { required: true, pattern: /^[A-Za-z0-9_\-=+/]+$/ });
+      subs.push({
+        id: uid('d_'), endpoint, keys: { p256dh: key(s.keys?.p256dh, 200, 'p256dh'), auth: key(s.keys?.auth, 100, 'auth') },
+        label: str(s.label, 60, 'label') || 'Device', createdAt: Number.isFinite(s.createdAt) ? s.createdAt : Date.now(),
+      });
+    } catch { /* a device that cannot be validated is left out; it can subscribe again */ }
+  }
+  return { vapid: { publicKey: doc.vapid.publicKey, privateKey: doc.vapid.privateKey }, subs };
+}
+
 // ------------------------------------------------------------------ app
 
 export function createApp(opts = {}) {
   const cfg = { ...config, ...opts };
   const log = opts.log || console;
   const store = new Store(cfg.dataDir);
-  const notifier = new Notifier(store, { publicUrl: cfg.publicUrl, vapidSubject: cfg.vapidSubject, log, pushAgent: opts.pushAgent || null, telegramBase: opts.telegramBase });
+  const notifier = new Notifier(store, {
+    publicUrl: cfg.publicUrl, vapidSubject: cfg.vapidSubject, log, pushAgent: opts.pushAgent || null,
+    telegramBase: opts.telegramBase, slackBase: opts.slackBase, slackHooksBase: opts.slackHooksBase,
+  });
   notifier.init();
   const auth = new Auth(store, { adminPassword: cfg.adminPassword, cookieSecure: cfg.cookieSecure, log });
+  // Digital Asset Links: lets the Android app prove it belongs to this site. Off without a fingerprint.
+  const android = { package: androidPackageName(cfg.androidPackage, log), fingerprints: androidFingerprints(cfg.androidCertSha256, log) };
+  // Pending passkey ceremonies: single use, five minutes. Sign-in is open to anyone, so it has its
+  // own store: a flood of anonymous requests cannot push out an admin's registration in progress.
+  const challenges = new ChallengeStore();
+  const loginChallenges = new ChallengeStore();
   const sseClients = new Set();
   const notifyClients = new Set(); // desktop app / dashboards that show alerts from the stream
   const pairCodes = new Map(); // one-time phone pairing codes -> expiry
@@ -308,7 +395,8 @@ export function createApp(opts = {}) {
     count: () => notifyClients.size,
     emit: (payload) => { for (const res of notifyClients) push(res, `event: notify\ndata: ${JSON.stringify(payload)}\n\n`); },
   };
-  const telegram = new TelegramCommands(notifier, engine.telegramHandlers(), log);
+  const telegram = new TelegramCommands(notifier, engine.chatHandlers('telegram'), log);
+  const slack = new SlackCommands(notifier, engine.chatHandlers('slack'), log);
 
   function clientIp(req) {
     // The last entry is the one our own proxy added; earlier ones can be forged by the client.
@@ -328,26 +416,75 @@ export function createApp(opts = {}) {
     res.end(payload);
   }
 
-  function readBody(req, limit = 64 * 1024) {
+  /** The request body as a Buffer; rejects with 413 over `limit`. */
+  function readRaw(req, limit) {
     return new Promise((resolve, reject) => {
       const chunks = [];
       let size = 0;
       req.on('data', (d) => {
         size += d.length;
-        if (size > limit) { reject(new HttpError(413, 'Body too large')); req.destroy(); return; }
-        chunks.push(d);
+        if (size <= limit) { chunks.push(d); return; }
+        // Refuse, but keep reading (and dropping) a little: a client cut off in the middle of
+        // its upload sees a broken connection instead of the 413. Past that, hang up.
+        chunks.length = 0;
+        reject(new HttpError(413, 'Body too large'));
+        if (size > limit + 4 * 1024 * 1024) req.destroy();
       });
-      req.on('end', () => {
-        if (!size) return resolve({});
-        try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))); } catch { reject(new HttpError(400, 'Invalid JSON')); }
-      });
+      req.on('end', () => resolve(Buffer.concat(chunks)));
       req.on('error', reject);
     });
   }
 
+  async function readBody(req, limit = 64 * 1024) {
+    const raw = await readRaw(req, limit);
+    if (!raw.length) return {};
+    let body;
+    try { body = JSON.parse(raw.toString('utf8')); } catch { throw new HttpError(400, 'Invalid JSON'); }
+    // Every endpoint reads fields of an object; `null` or a number used to end in a 500.
+    if (!body || typeof body !== 'object') throw new HttpError(400, 'The request body must be a JSON object');
+    return body;
+  }
+
+  const sessionOf = (req) => parseCookies(req.headers.cookie)[COOKIE];
+
+  /** End live streams whose session is no longer valid, at once rather than at their next ping. */
+  function dropStaleStreams() {
+    for (const res of sseClients) if (!auth.verify(res.session)) res.end();
+  }
+
+  /**
+   * Who a passkey is registered with and where the browser must be: { rpId, origins }, or
+   * null when that cannot be known. It comes from PUBLIC_URL. A browser binds a passkey to
+   * the site it is on and signs that site's address, so taking the address from request
+   * headers would let anyone who can send a request choose it. The one exception is
+   * "localhost", which every browser resolves to the machine it runs on.
+   */
+  function relyingParty(req) {
+    if (cfg.publicUrl) {
+      try {
+        const u = new URL(cfg.publicUrl);
+        // Browsers offer passkeys on https and on localhost only.
+        return u.protocol === 'https:' || u.hostname === 'localhost' ? { rpId: u.hostname, origins: [u.origin] } : null;
+      } catch { return null; }
+    }
+    const m = /^localhost(?::(\d{1,5}))?$/i.exec(String(req.headers.host || ''));
+    return m ? { rpId: 'localhost', origins: [`http://localhost${m[1] ? `:${Number(m[1])}` : ''}`] } : null;
+  }
+
+  function needRelyingParty(req) {
+    const rp = relyingParty(req);
+    if (!rp) throw new HttpError(400, PASSKEY_SETUP);
+    return rp;
+  }
+
+  function passkeys() {
+    if (!Array.isArray(store.auth.passkeys)) store.auth.passkeys = [];
+    return store.auth.passkeys;
+  }
+
   /** 'admin', 'viewer' or null. */
   function isAuthed(req) {
-    return auth.verify(parseCookies(req.headers.cookie)[COOKIE]);
+    return auth.verify(sessionOf(req));
   }
 
   function serveStatic(req, res, pathname) {
@@ -439,7 +576,6 @@ export function createApp(opts = {}) {
     const s = { ...fullSnapshot(), role, demo: !!cfg.demo, serverTz: Intl.DateTimeFormat().resolvedOptions().timeZone, viewerSet: !!store.auth.viewerHash };
     if (role === 'admin') return s;
     const { notify, networks, ...settings } = s.settings;
-    const noAuth = (u) => (u ? u.replace(/\/\/[^/@]*@/, '//') : u);
     return {
       ...s,
       settings: {
@@ -448,7 +584,7 @@ export function createApp(opts = {}) {
         notify: { pausedUntil: notify.pausedUntil },
       },
       refs: Object.fromEntries(Object.entries(s.refs).map(([n, r]) => [n, { ...r, endpoints: {} }])),
-      targets: s.targets.map((t) => ({ ...t, notes: '', ...(t.url ? { url: noAuth(t.url) } : {}) })),
+      targets: s.targets.map((t) => ({ ...t, notes: '', ...(t.url ? { url: redactUrl(t.url) } : {}) })),
       pushDevices: [], notifyLast: {},
     };
   }
@@ -459,6 +595,97 @@ export function createApp(opts = {}) {
     if (!m) return null;
     const hash = sha256(m[1]);
     return store.targets.find((t) => t.type === 'server' && t.tokenHash && safeEqual(t.tokenHash, hash)) || null;
+  }
+
+  /**
+   * Add targets that are not monitored yet. `restore` (an encrypted backup) keeps the agent
+   * tokens of servers; `replace` also brings targets that already exist in line with the backup.
+   */
+  function importTargets(list, { restore = false, replace = false } = {}) {
+    const byKey = new Map(store.targets.map((t) => [targetKey(t), t]));
+    const fromList = new Set();
+    const result = { added: [], skipped: [], errors: [], tokens: [], agentTokens: 0, keys: fromList };
+    list.forEach((input, i) => {
+      try {
+        const { id, createdAt, tokenHash, maintenanceUntil, ...clean } = input || {};
+        const t = cleanTarget(clean);
+        const key = targetKey(t);
+        const hash = restore && t.type === 'server' && typeof tokenHash === 'string' && /^[a-f0-9]{64}$/.test(tokenHash) ? tokenHash : null;
+        const existing = byKey.get(key);
+        if (existing) {
+          const update = replace && !fromList.has(key);
+          if (update) {
+            Object.assign(existing, cleanTarget(clean, existing));
+            if (hash && existing.tokenHash !== hash) { existing.tokenHash = hash; result.agentTokens++; }
+          }
+          fromList.add(key);
+          result.skipped.push({ index: i, name: t.name, reason: update ? 'already monitored — updated from the backup' : 'already monitored' });
+          return;
+        }
+        fromList.add(key);
+        byKey.set(key, t);
+        if (hash) {
+          t.tokenHash = hash;
+          result.agentTokens++;
+        } else if (t.type === 'server') {
+          const token = randomToken(24);
+          t.tokenHash = sha256(token);
+          result.tokens.push({ id: t.id, name: t.name, role: t.role, token });
+        }
+        store.targets.push(t);
+        result.added.push({ id: t.id, name: t.name, type: t.type, network: t.network || null });
+      } catch (e) {
+        result.errors.push({ index: i, name: input?.name || null, error: e.message });
+      }
+    });
+    return result;
+  }
+
+  /** Restore from an encrypted backup: { backup, passphrase, mode: 'merge' | 'replace' }. */
+  async function restoreBackup(body) {
+    const mode = body.mode ?? 'merge';
+    if (!['merge', 'replace'].includes(mode)) throw new HttpError(400, 'mode must be merge or replace');
+    let doc;
+    try {
+      doc = await decryptBackup(body.backup, body.passphrase);
+    } catch (e) {
+      if (e instanceof BackupError) throw new HttpError(400, e.message);
+      throw e;
+    }
+    // From here on nothing waits, so the restore is applied in one go. Everything that came
+    // out of the file goes through the same checks as input typed into the dashboard.
+    // Without a target list it is not one of ours, and "replace" would empty the monitor.
+    if (!doc || typeof doc !== 'object' || !Array.isArray(doc.targets)) throw new HttpError(400, 'This backup file has an unexpected format');
+    const list = doc.targets;
+    if (list.length > 1000) throw new HttpError(400, 'At most 1000 targets per import');
+    const replace = mode === 'replace';
+    const { agentTokens, keys, ...result } = importTargets(list, { restore: true, replace });
+    let removed = 0;
+    if (replace) {
+      for (const t of store.targets.filter((x) => !keys.has(targetKey(x)))) {
+        store.targets = store.targets.filter((x) => x !== t);
+        engine.removeTargetState(t.id);
+        removed++;
+      }
+    }
+    const settings = settingsFromBackup(doc.settings, store.settings, { keepSecrets: !replace });
+    result.errors.push(...settings.errors);
+    const settingsRestored = Object.keys(settings.patch).length > 0;
+    if (settingsRestored) store.updateSettings(settings.patch);
+    // Phones are subscribed to one key pair. Merging keeps this monitor's own devices working.
+    let pushDevices = 0;
+    const push = replace || !store.pushSubscriptions.length ? pushFromBackup(doc) : null;
+    if (push) {
+      store.vapid = push.vapid;
+      store.pushSubscriptions = push.subs;
+      notifier.init();
+      pushDevices = push.subs.length;
+    }
+    store.addEvent({ type: 'system', targetId: SYSTEM_ID, targetName: 'Monitor', severity: 'info', message: `Restored from an encrypted backup (${mode}: ${result.added.length} added${removed ? `, ${removed} removed` : ''})` });
+    store.saveConfig();
+    broadcast();
+    engine.runCycle().catch((e) => log.warn(`[engine] post-restore cycle failed: ${errMsg(e)}`));
+    return { ...result, restored: { settings: settingsRestored, channels: settings.channels, pushDevices, agentTokens, removed } };
   }
 
   async function api(req, res, pathname) {
@@ -480,6 +707,20 @@ export function createApp(opts = {}) {
       return send(res, 200, { ok: true, interval: store.settings.intervals.checkSec });
     }
 
+    // Slack slash command and message buttons (authenticated by Slack's request signature).
+    if ((pathname === '/api/slack/commands' || pathname === '/api/slack/actions') && method === 'POST') {
+      if (!slack.enabled()) throw new HttpError(404, 'Not found');
+      const raw = await readRaw(req, 256 * 1024);
+      if (!slack.verify(req.headers, raw)) throw new HttpError(401, 'Invalid Slack signature');
+      const form = Object.fromEntries(new URLSearchParams(raw.toString('utf8')));
+      if (form.ssl_check) return send(res, 200, '');
+      if (pathname === '/api/slack/commands') return send(res, 200, slack.command(form));
+      let payload;
+      try { payload = JSON.parse(form.payload); } catch { throw new HttpError(400, 'Invalid payload'); }
+      slack.action(payload);
+      return send(res, 200, ''); // the message itself is updated through the response_url
+    }
+
     const mutating = method !== 'GET' && method !== 'HEAD';
     if (mutating && req.headers['x-bdxmon'] !== '1') throw new HttpError(403, 'Missing X-Bdxmon header');
 
@@ -498,10 +739,48 @@ export function createApp(opts = {}) {
       return send(res, 200, { ok: true, role }, { 'set-cookie': auth.cookieHeader(s.value, s.maxAge) });
     }
     if (pathname === '/api/logout' && method === 'POST') {
+      // Clearing the cookie is not enough: a copy of it must stop working too.
+      if (auth.revoke(sessionOf(req))) dropStaleStreams();
       return send(res, 200, { ok: true }, { 'set-cookie': auth.cookieHeader('', 0) });
     }
     if (pathname === '/api/session') {
-      return send(res, 200, { authenticated: !!isAuthed(req) });
+      return send(res, 200, { authenticated: !!isAuthed(req), passkeys: passkeys().length > 0, passkeysAvailable: !!relyingParty(req) });
+    }
+    // Sign-in with a passkey (fingerprint, Face ID, security key): same limits as the password.
+    if (pathname === '/api/passkeys/login/options' && method === 'POST') {
+      if (!auth.allowAttempt(ip)) throw new HttpError(429, 'Too many attempts — try again in 15 minutes');
+      const rp = needRelyingParty(req);
+      if (!passkeys().length) throw new HttpError(404, 'No passkey is registered');
+      const { options, challenge } = authenticationOptions({ rpId: rp.rpId, allowCredentialIds: passkeys().map((p) => ({ id: p.id, transports: p.transports })) });
+      return send(res, 200, { options, token: loginChallenges.issue({ kind: 'login', challenge }) });
+    }
+    if (pathname === '/api/passkeys/login' && method === 'POST') {
+      if (!auth.allowAttempt(ip)) throw new HttpError(429, 'Too many attempts — try again in 15 minutes');
+      const rp = needRelyingParty(req);
+      const body = await readBody(req);
+      if (!auth.allowAttempt(ip)) throw new HttpError(429, 'Too many attempts — try again in 15 minutes'); // parallel requests
+      try {
+        const pending = loginChallenges.take(body.token);
+        if (!pending || pending.kind !== 'login') throw new Error('unknown, expired or already used challenge token');
+        const id = body.response?.id;
+        const cred = passkeys().find((p) => typeof id === 'string' && safeEqual(p.id, id));
+        if (!cred) throw new Error('credential is not registered');
+        const r = verifyAuthentication({
+          response: body.response, expectedChallenge: pending.challenge, expectedOrigins: rp.origins, rpId: rp.rpId,
+          credential: { credentialId: cred.id, publicKey: cred.publicKey, alg: cred.alg, signCount: cred.signCount },
+        });
+        cred.signCount = r.signCount;
+        cred.lastUsedAt = Date.now();
+        store.saveConfig();
+      } catch (e) {
+        // The reason stays in the log: it would only help someone who is guessing.
+        auth.recordFailure(ip);
+        log.warn(`[auth] failed passkey sign-in from ${ip}: ${errMsg(e)}`);
+        throw new HttpError(401, PASSKEY_FAILED);
+      }
+      auth.clearFailures(ip);
+      const s = auth.issue('admin');
+      return send(res, 200, { ok: true, role: 'admin' }, { 'set-cookie': auth.cookieHeader(s.value, s.maxAge) });
     }
     if (pathname === '/api/pair/redeem' && method === 'POST') {
       if (!auth.allowAttempt(ip)) throw new HttpError(429, 'Too many attempts — try again in 15 minutes');
@@ -539,6 +818,7 @@ export function createApp(opts = {}) {
     if (pathname === '/api/stream' && method === 'GET') {
       res.writeHead(200, { ...SECURITY_HEADERS, 'content-type': 'text/event-stream', 'cache-control': 'no-store', connection: 'keep-alive', 'x-accel-buffering': 'no' });
       res.write('retry: 5000\n\n');
+      res.session = sessionOf(req);
       sseClients.add(res);
       const wantsNotify = new URL(req.url, 'http://x').searchParams.get('notify') === '1';
       if (wantsNotify) notifyClients.add(res);
@@ -653,6 +933,7 @@ export function createApp(opts = {}) {
       if (pw && pw.length < 10) throw new HttpError(400, 'The read-only password must be at least 10 characters');
       if (pw && auth.checkPassword(pw)) throw new HttpError(400, 'Use a password different from the admin password');
       auth.setViewerPassword(pw);
+      dropStaleStreams();
       broadcast();
       return send(res, 200, { ok: true });
     }
@@ -665,30 +946,12 @@ export function createApp(opts = {}) {
     }
 
     if (pathname === '/api/import' && method === 'POST') {
-      const body = await readBody(req, 2 * 1024 * 1024);
+      const body = await readBody(req, 6 * 1024 * 1024);
+      if (body.backup !== undefined) return send(res, 200, await restoreBackup(body));
       const list = Array.isArray(body.targets) ? body.targets : [];
       if (!list.length) throw new HttpError(400, 'Nothing to import');
       if (list.length > 1000) throw new HttpError(400, 'At most 1000 targets per import');
-      const keys = new Set(store.targets.map(targetKey));
-      const result = { added: [], skipped: [], errors: [], tokens: [] };
-      list.forEach((input, i) => {
-        try {
-          const { id, createdAt, tokenHash, maintenanceUntil, ...clean } = input || {};
-          const t = cleanTarget(clean);
-          const key = targetKey(t);
-          if (keys.has(key)) { result.skipped.push({ index: i, name: t.name, reason: 'already monitored' }); return; }
-          keys.add(key);
-          if (t.type === 'server') {
-            const token = randomToken(24);
-            t.tokenHash = sha256(token);
-            result.tokens.push({ id: t.id, name: t.name, role: t.role, token });
-          }
-          store.targets.push(t);
-          result.added.push({ id: t.id, name: t.name, type: t.type, network: t.network || null });
-        } catch (e) {
-          result.errors.push({ index: i, name: input?.name || null, error: e.message });
-        }
-      });
+      const result = importTargets(list);
       if (result.added.length) {
         store.addEvent({ type: 'system', targetId: SYSTEM_ID, targetName: 'Monitor', severity: 'info', message: `Imported ${result.added.length} target(s)` });
         store.saveConfig();
@@ -696,6 +959,15 @@ export function createApp(opts = {}) {
         engine.runCycle().catch((e) => log.warn(`[engine] post-import cycle failed: ${errMsg(e)}`));
       }
       return send(res, 200, result);
+    }
+
+    if (pathname === '/api/export' && method === 'POST') {
+      const { passphrase } = await readBody(req);
+      if (typeof passphrase !== 'string' || passphrase.length < 12) throw new HttpError(400, 'The passphrase must be at least 12 characters');
+      if (passphrase.length > 256) throw new HttpError(400, 'The passphrase must be at most 256 characters');
+      const envelope = await encryptBackup(backupDoc(store), passphrase);
+      store.addEvent({ type: 'system', targetId: SYSTEM_ID, targetName: 'Monitor', severity: 'info', message: 'Encrypted backup created' });
+      return send(res, 200, envelope, { 'content-disposition': `attachment; filename="beldex-ops-monitor-backup-${envelope.exportedAt.slice(0, 10)}.json"` });
     }
 
     if (pathname === '/api/export' && method === 'GET') {
@@ -785,7 +1057,7 @@ export function createApp(opts = {}) {
 
     if (pathname === '/api/notify/test' && method === 'POST') {
       const body = await readBody(req);
-      const channel = ['webpush', 'desktop', 'ntfy', 'telegram', 'webhook'].includes(body.channel) ? body.channel : null;
+      const channel = ['webpush', 'desktop', 'ntfy', 'telegram', 'slack', 'webhook'].includes(body.channel) ? body.channel : null;
       const r = await notifier.send({
         title: 'Test notification',
         body: 'Beldex Ops Monitor can reach you on this channel.',
@@ -805,11 +1077,57 @@ export function createApp(opts = {}) {
       if (next.length < 10) throw new HttpError(400, 'New password must be at least 10 characters');
       auth.setPassword(next);
       auth.rotateSecret();
+      dropStaleStreams();
       const s = auth.issue();
       return send(res, 200, { ok: true }, { 'set-cookie': auth.cookieHeader(s.value, s.maxAge) });
     }
+    if (pathname === '/api/passkeys' && method === 'GET') {
+      return send(res, 200, { passkeys: passkeys().map((p) => ({ id: p.id, label: p.label, createdAt: p.createdAt, lastUsedAt: p.lastUsedAt || null })) });
+    }
+    if (pathname === '/api/passkeys/register/options' && method === 'POST') {
+      const rp = needRelyingParty(req);
+      if (passkeys().length >= MAX_PASSKEYS) throw new HttpError(400, `Too many passkeys (max ${MAX_PASSKEYS}) — remove one first`);
+      if (!store.auth.passkeyUserId) { store.auth.passkeyUserId = randomToken(16); store.saveConfig(); }
+      const { options, challenge } = registrationOptions({
+        rpId: rp.rpId, rpName: 'Beldex Ops Monitor', userId: store.auth.passkeyUserId, userName: 'admin',
+        excludeCredentialIds: passkeys().map((p) => ({ id: p.id, transports: p.transports })),
+      });
+      return send(res, 200, { options, token: challenges.issue({ kind: 'register', challenge }) });
+    }
+    if (pathname === '/api/passkeys/register' && method === 'POST') {
+      const rp = needRelyingParty(req);
+      const body = await readBody(req);
+      const label = str(body.label, 60, 'label') || 'Passkey';
+      const pending = challenges.take(body.token);
+      if (!pending || pending.kind !== 'register') throw new HttpError(400, 'This request has expired — start again');
+      let cred;
+      try {
+        cred = verifyRegistration({ response: body.response, expectedChallenge: pending.challenge, expectedOrigins: rp.origins, rpId: rp.rpId });
+      } catch (e) {
+        log.warn(`[auth] passkey registration failed: ${errMsg(e)}`);
+        throw new HttpError(400, 'This passkey could not be verified');
+      }
+      if (passkeys().some((p) => p.id === cred.credentialId)) throw new HttpError(409, 'This passkey is already registered');
+      if (passkeys().length >= MAX_PASSKEYS) throw new HttpError(400, `Too many passkeys (max ${MAX_PASSKEYS}) — remove one first`);
+      const entry = { id: cred.credentialId, publicKey: cred.publicKey, alg: cred.alg, signCount: cred.signCount, label, createdAt: Date.now(), lastUsedAt: null, transports: cred.transports };
+      passkeys().push(entry);
+      store.saveConfig();
+      store.addEvent({ type: 'system', targetId: SYSTEM_ID, targetName: 'Monitor', severity: 'info', message: `Passkey added (${label})` });
+      return send(res, 200, { ok: true, passkey: { id: entry.id, label, createdAt: entry.createdAt } });
+    }
+    m = /^\/api\/passkeys\/([A-Za-z0-9_-]{1,1400})$/.exec(pathname);
+    if (m && method === 'DELETE') {
+      const gone = passkeys().find((p) => p.id === m[1]);
+      if (!gone) throw new HttpError(404, 'Passkey not found');
+      store.auth.passkeys = passkeys().filter((p) => p !== gone);
+      store.saveConfig();
+      store.addEvent({ type: 'system', targetId: SYSTEM_ID, targetName: 'Monitor', severity: 'info', message: `Passkey removed (${gone.label})` });
+      return send(res, 200, { ok: true });
+    }
+
     if (pathname === '/api/logout-all' && method === 'POST') {
       auth.rotateSecret();
+      dropStaleStreams();
       return send(res, 200, { ok: true }, { 'set-cookie': auth.cookieHeader('', 0) });
     }
 
@@ -848,18 +1166,26 @@ export function createApp(opts = {}) {
       } catch (e) {
         const status = e.status || 500;
         if (status >= 500) log.error(`[http] ${req.method} ${pathname}: ${e.stack || e}`);
-        if (!res.headersSent) send(res, status, { error: status >= 500 ? 'Server error' : e.message });
+        // After a refused upload the rest of the body is not read: the connection cannot be reused.
+        if (!res.headersSent) send(res, status, { error: status >= 500 ? 'Server error' : e.message }, status === 413 ? { connection: 'close' } : {});
       }
       return;
     }
     if (req.method !== 'GET' && req.method !== 'HEAD') return send(res, 405, 'Method not allowed');
+    if (pathname === '/.well-known/assetlinks.json') {
+      if (!android.fingerprints.length) return send(res, 404, 'Not found');
+      return send(res, 200, [{
+        relation: ['delegate_permission/common.handle_all_urls'],
+        target: { namespace: 'android_app', package_name: android.package, sha256_cert_fingerprints: android.fingerprints },
+      }], { 'content-type': 'application/json', 'cache-control': 'public, max-age=3600' });
+    }
     return serveStatic(req, res, pathname);
   });
   server.requestTimeout = 60000;
   server.headersTimeout = 20000;
 
   return {
-    server, store, engine, notifier, auth, telegram,
+    server, store, engine, notifier, auth, telegram, slack,
     start() {
       return new Promise((resolve, reject) => {
         server.once('error', reject);

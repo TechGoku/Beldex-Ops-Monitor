@@ -6,6 +6,7 @@ import path from 'node:path';
 import { createApp } from '../src/server.js';
 import { randomToken, dayKey } from '../src/util.js';
 
+const VERSION = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 const PORT = Number(process.env.DEMO_PORT || 8788);
 const PASSWORD = randomToken(12);
 const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bdxmon-demo-'));
@@ -67,7 +68,7 @@ function result(t, now) {
     return {
       problems: disk >= 85 ? [{ key: 'disk:/', severity: 'warn', message: `Disk / ${disk.toFixed(0)}% full` }] : [],
       data: {
-        role: t.role, agentVersion: '1.1.0', hostname: t.name.toLowerCase().replaceAll(' ', '-'), os: 'Ubuntu 24.04 LTS', kernel: '6.8.0', uptimeSec: 41 * 86400, cpus: 4,
+        role: t.role, agentVersion: VERSION, hostname: t.name.toLowerCase().replaceAll(' ', '-'), os: 'Ubuntu 24.04 LTS', kernel: '6.8.0', uptimeSec: 41 * 86400, cpus: 4,
         load: [load, load, load], memPct: mem, mem: { total: 16e9, available: 16e9 * (1 - mem / 100), swap_total: 0, swap_free: 0 },
         disks: [{ mount: '/', total: 5e11, used: 5e9 * disk, free: 5e9 * (100 - disk), pct: +disk.toFixed(1) }],
         net: { iface: 'eth0', rxRate: net * 0.55, txRate: net * 0.45 }, ntpSynced: true, skewSec: 0.1,

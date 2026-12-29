@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="bg">@color/bg_dark</color>
+    <color name="surface">@color/surface_dark</color>
+    <color name="text">#F5F5F7</color>
+    <color name="text_muted">#98989D</color>
+    <color name="border">#38383A</color>
+    <color name="danger">#FF6961</color>
+    <color name="warning">#FFB340</color>
+</resources>

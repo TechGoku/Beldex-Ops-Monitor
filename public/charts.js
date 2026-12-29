@@ -1,4 +1,5 @@
-/* Single-series time charts (SVG, no dependencies): crosshair, keyboard, table view. */
+/* Charts (SVG, no dependencies): single-series time charts with crosshair, keyboard and
+   table view; progress rings and status donuts. */
 const NS = 'http://www.w3.org/2000/svg';
 const svg = (tag, attrs = {}, text) => {
   const e = document.createElementNS(NS, tag);
@@ -39,7 +40,10 @@ export function timeChart({ label, unit, points, from, to, limits = [], fixedMax
   const box = html('figure', 'chart');
   const head = html('figcaption', 'chart-head');
   head.append(html('span', 'chart-title', label));
-  if (pts.length) head.append(html('span', 'chart-now', withUnit(pts.at(-1)[1])));
+  if (pts.length) {
+    head.append(html('span', 'chart-now', withUnit(pts.at(-1)[1])));
+    if (limits.length) head.append(html('span', 'chart-note', `${String(limits[0].label).toLowerCase()} at ${withUnit(limits[0].value)}`));
+  }
   box.append(head);
   if (!pts.length) { box.append(html('div', 'muted small chart-none', 'No data in this period yet.')); return box; }
 
@@ -140,5 +144,93 @@ export function dayStrip(dates, daily) {
     c.title = `${dates[i]}: ${v == null ? 'no data' : `${(v * 100).toFixed(v >= 0.99995 ? 0 : 2)}% uptime`}`;
     box.append(c);
   });
+  return box;
+}
+
+// ------------------------------------------------------------------ rings and donuts
+
+const finite = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+function ringBox(cls, size, label) {
+  const box = html('div', cls);
+  box.setAttribute('role', 'img');
+  box.setAttribute('aria-label', label || '');
+  box.style.width = `${size}px`;
+  box.style.height = `${size}px`;
+  return box;
+}
+function ringCenter(size, center, sub) {
+  const mid = html('div', 'ring-center');
+  mid.setAttribute('aria-hidden', 'true');
+  if (center != null) {
+    const b = html('b', '', String(center));
+    b.style.fontSize = `${Math.max(10, Math.round(size * (String(center).length > 4 ? 0.19 : 0.23)))}px`;
+    mid.append(b);
+  }
+  if (sub) {
+    const sm = html('small', '', sub);
+    sm.style.fontSize = `${Math.max(9, Math.round(size * 0.115))}px`;
+    mid.append(sm);
+  }
+  return mid;
+}
+
+/**
+ * Progress ring: `value` is 0–100 (null or NaN = no data, drawn as an empty track).
+ * status: ok | warn | crit | info | accent | unknown — sets the colour; say the same in
+ * `label` (the accessible name) and in the text next to the ring.
+ * The fill animates once when the ring is first shown; later updates glide to the new value.
+ */
+export function ring({ value, status = 'ok', size = 88, thickness = null, center = null, sub = null, label = '', animate = true } = {}) {
+  const raw = finite(value);
+  const v = raw == null ? null : Math.max(0, Math.min(100, raw));
+  const t = thickness ?? Math.max(4, Math.round(size * 0.105));
+  const r = (size - t) / 2;
+  const c = size / 2;
+  const box = ringBox(`ring s-${v == null ? 'unknown' : status}${animate ? ' animate' : ''}`, size, label);
+  const s = svg('svg', { viewBox: `0 0 ${size} ${size}`, width: size, height: size, 'data-live': '1', 'aria-hidden': 'true', focusable: 'false' });
+  s.append(svg('circle', { class: 'ring-track', cx: c, cy: c, r, 'stroke-width': t }),
+    svg('circle', {
+      class: 'ring-fill', cx: c, cy: c, r, 'stroke-width': t, pathLength: 100, 'stroke-dasharray': '100 100',
+      'stroke-dashoffset': (100 - (v ?? 0)).toFixed(2), transform: `rotate(-90 ${c} ${c})`, visibility: v ? 'visible' : 'hidden',
+    }));
+  box.append(s, ringCenter(size, center ?? (v == null ? '—' : `${Math.round(v)}%`), sub));
+  return box;
+}
+
+/** A ring with its title and a detail line: under it, or beside it with `horizontal`. `extra` is an optional node (e.g. a status pill). */
+export function gauge({ title, detail = '', extra = null, horizontal = false, ...ringOptions }) {
+  const box = html('div', `gauge${horizontal ? ' h' : ''}`);
+  box.append(ring(ringOptions), html('div', 'g-title', title));
+  if (detail) box.append(html('div', 'g-detail', detail));
+  if (extra) box.append(extra);
+  return box;
+}
+
+/**
+ * Donut of parts. segments: [{ value, status }] with status ok | warn | crit | info | unknown.
+ * One arc is always drawn per segment so live updates keep their place.
+ */
+export function donut({ segments, size = 56, thickness = null, center = null, sub = null, label = '', animate = true } = {}) {
+  const parts = segments.map((p) => ({ status: p.status, value: Math.max(0, finite(p.value) ?? 0) }));
+  const total = parts.reduce((sum, p) => sum + p.value, 0);
+  const t = thickness ?? Math.max(4, Math.round(size * 0.13));
+  const r = (size - t) / 2;
+  const c = size / 2;
+  const box = ringBox(`ring donut${animate ? ' animate' : ''}`, size, label);
+  const s = svg('svg', { viewBox: `0 0 ${size} ${size}`, width: size, height: size, 'data-live': '1', 'aria-hidden': 'true', focusable: 'false' });
+  s.append(svg('circle', { class: 'ring-track', cx: c, cy: c, r, 'stroke-width': t }));
+  const gap = parts.filter((p) => p.value > 0).length > 1 ? 2 : 0;
+  let start = 0;
+  for (const p of parts) {
+    const share = total ? (p.value / total) * 100 : 0;
+    const len = Math.max(share - gap, share ? 0.8 : 0);
+    s.append(svg('circle', {
+      class: `d-seg d-${p.status}`, cx: c, cy: c, r, 'stroke-width': t, pathLength: 100,
+      'stroke-dasharray': `${len.toFixed(2)} ${(100 - len).toFixed(2)}`, 'stroke-dashoffset': (-start - gap / 2).toFixed(2),
+      transform: `rotate(-90 ${c} ${c})`, visibility: share ? 'visible' : 'hidden',
+    }));
+    start += share;
+  }
+  box.append(s, ringCenter(size, center ?? total, sub));
   return box;
 }

@@ -5,19 +5,30 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>Beldex Ops Monitor</title>
   <meta name="description" content="Masternodes, daemons, explorers, BelNet exit nodes and servers — one monitor.">
-  <meta name="theme-color" content="#191919">
-  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#f5f5f7" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)">
   <meta name="mobile-web-app-capable" content="yes">
-  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
   <meta name="apple-mobile-web-app-title" content="BDX Ops">
+  <meta name="format-detection" content="telephone=no">
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="icon" href="/icons/icon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
   <link rel="stylesheet" href="/styles.css">
+  <script src="/theme.js"></script>
   <script type="module" src="/app.js"></script>
 </head>
 <body>
-  <div id="app"><div class="empty">Loading…</div></div>
-  <noscript>This dashboard needs JavaScript.</noscript>
+  <div id="app">
+    <div class="boot" role="status" aria-label="Loading Beldex Ops Monitor">
+      <div class="sk title"></div>
+      <div class="sk line w40"></div>
+      <div class="sk block" style="height:88px;margin-top:18px"></div>
+      <div class="sk-grid"><div class="sk block"></div><div class="sk block"></div><div class="sk block"></div></div>
+    </div>
+  </div>
+  <noscript><p style="padding:24px;font-family:sans-serif">Beldex Ops Monitor needs JavaScript.</p></noscript>
 </body>
 </html>

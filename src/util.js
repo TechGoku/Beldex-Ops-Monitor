@@ -1,6 +1,9 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
+
+export const VERSION = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 
 export const SEV = { ok: 0, info: 1, warn: 2, crit: 3 };
 export const SEV_NAMES = ['ok', 'info', 'warn', 'crit'];
@@ -63,10 +66,16 @@ export function atomicToBdx(v) {
 }
 
 /**
- * Small HTTP(S) client with hard timeout, body cap and TLS certificate capture.
- * Returns { status, headers, body, ms, cert } or throws on network error/timeout.
+ * Text (a URL, or a message containing URLs) without any `user:password@` part.
+ * RPC endpoints and probe URLs may carry credentials; use this on everything that is
+ * shown, logged, stored in an alert or sent in a notification.
  */
-export function httpRequest(url, {
+export function redactUrl(s) {
+  return String(s ?? '').replace(/(\b[a-z][a-z0-9+.-]*:\/\/)[^\s/?#]*@/gi, '$1');
+}
+
+/** One request, no redirects. Resolves { status, headers, body, ms, cert }. */
+function requestOnce(url, {
   method = 'GET',
   headers = {},
   body = null,
@@ -76,13 +85,13 @@ export function httpRequest(url, {
 } = {}) {
   return new Promise((resolve, reject) => {
     let u;
-    try { u = new URL(url); } catch { return reject(new Error(`Invalid URL: ${url}`)); }
+    try { u = new URL(url); } catch { return reject(new Error(`Invalid URL: ${redactUrl(url)}`)); }
     const lib = u.protocol === 'https:' ? https : u.protocol === 'http:' ? http : null;
     if (!lib) return reject(new Error(`Unsupported protocol: ${u.protocol}`));
     const started = Date.now();
     const opts = {
       method,
-      headers: { 'user-agent': 'beldex-ops-monitor/1.0', ...headers },
+      headers: { 'user-agent': `beldex-ops-monitor/${VERSION}`, ...headers },
       timeout: timeoutMs,
     };
     if (lib === https) {
@@ -124,6 +133,67 @@ export function httpRequest(url, {
     if (body != null) req.write(body);
     req.end();
   });
+}
+
+const REDIRECT = new Set([301, 302, 303, 307, 308]);
+
+function redirectError(message) {
+  const e = new Error(message);
+  e.redirect = true; // told apart from "not reachable" by the HTTP check
+  return e;
+}
+
+/**
+ * Small HTTP(S) client with hard timeout, body cap and TLS certificate capture.
+ * Returns { status, headers, body, ms, cert, url, redirects } or throws on network
+ * error/timeout.
+ *
+ * `maxRedirects` (default 0: the 3xx itself is returned) follows redirects of GET/HEAD
+ * requests. `timeoutMs` then covers the whole chain, `ms` is the sum of all hops, and
+ * `cert`, `status` and `body` are those of the last one. A loop or a longer chain throws
+ * an error with `redirect: true`.
+ */
+export async function httpRequest(url, { maxRedirects = 0, ...opts } = {}) {
+  const follow = maxRedirects > 0 && ['GET', 'HEAD'].includes(opts.method || 'GET');
+  if (!follow) {
+    const res = await requestOnce(url, opts);
+    return { ...res, url, redirects: 0 };
+  }
+  const timeoutMs = opts.timeoutMs ?? 10000;
+  const deadline = Date.now() + timeoutMs;
+  const seen = new Set();
+  let headers = opts.headers || {};
+  let current = String(url);
+  try { current = new URL(url).href; } catch { /* reported by the request below */ }
+  let ms = 0;
+  for (let hops = 0; ; hops++) {
+    seen.add(current);
+    let res;
+    try {
+      res = await requestOnce(current, { ...opts, headers, timeoutMs: Math.max(1, deadline - Date.now()) });
+    } catch (e) {
+      if (hops && /^Timed out/.test(e.message)) throw new Error(`Timed out after ${timeoutMs}ms (following ${hops} redirect${hops > 1 ? 's' : ''})`);
+      throw e;
+    }
+    ms += res.ms;
+    const location = res.headers.location;
+    if (!REDIRECT.has(res.status) || !location) return { ...res, ms, url: current, redirects: hops };
+    let next;
+    try { next = new URL(location, current); } catch { throw redirectError(`Redirects to an invalid address: ${redactUrl(location).slice(0, 200)}`); }
+    if (!['http:', 'https:'].includes(next.protocol)) throw redirectError(`Redirects to an unsupported address: ${redactUrl(next.href).slice(0, 200)}`);
+    next.hash = '';
+    if (seen.has(next.href)) throw redirectError(`Redirect loop: ${redactUrl(current)} → ${redactUrl(next.href)}`);
+    if (hops >= maxRedirects) throw redirectError(`Too many redirects (more than ${maxRedirects}), last to ${redactUrl(next.href)}`);
+    // Credentials are for the site they were given for, not for wherever it points.
+    const from = new URL(current);
+    if (next.origin !== from.origin) {
+      headers = Object.fromEntries(Object.entries(headers).filter(([k]) => !['authorization', 'cookie'].includes(k.toLowerCase())));
+    } else if (!next.username) {
+      next.username = from.username;
+      next.password = from.password;
+    }
+    current = next.href;
+  }
 }
 
 /** Run async fn over items with limited concurrency. */

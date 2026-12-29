@@ -2,7 +2,7 @@
 #   sudo useradd --system --home /var/lib/beldex-ops-monitor --shell /usr/sbin/nologin bdxmon
 #   sudo mkdir -p /var/lib/beldex-ops-monitor && sudo chown bdxmon: /var/lib/beldex-ops-monitor
 #   sudo cp -r . /opt/beldex-ops-monitor && cd /opt/beldex-ops-monitor && sudo npm ci --omit=dev
-#   sudo cp .env.example /etc/beldex-ops-monitor.env   # edit it; add DATA_DIR + HOST below
+#   sudo install -m 600 .env.example /etc/beldex-ops-monitor.env   # it holds the admin password: root only. Edit it.
 #   sudo cp deploy/beldex-ops-monitor.service /etc/systemd/system/ && sudo systemctl enable --now beldex-ops-monitor
 [Unit]
 Description=Beldex Ops Monitor
@@ -29,8 +29,14 @@ PrivateDevices=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectControlGroups=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
 RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
 LockPersonality=yes
+SystemCallArchitectures=native
 CapabilityBoundingSet=
 UMask=0077
 TimeoutStopSec=20

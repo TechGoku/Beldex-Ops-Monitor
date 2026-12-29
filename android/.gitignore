@@ -1,0 +1,27 @@
+# Build outputs
+.gradle/
+build/
+app/build/
+dist/
+*.apk
+*.aab
+*.ap_
+*.dex
+
+# Machine-specific settings (SDK path, optional default host)
+local.properties
+
+# Signing material — never commit
+keystore.properties
+*.jks
+*.keystore
+*.p12
+*.pepk
+
+# IDE
+.idea/
+*.iml
+.kotlin/
+captures/
+.cxx/
+__pycache__/

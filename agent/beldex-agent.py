@@ -13,6 +13,7 @@ agent.conf.example.json). Usage:
     beldex-agent --test          collect once, send it, print the response
 """
 import argparse
+import ipaddress
 import json
 import os
 import random
@@ -25,9 +26,10 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
-AGENT_VERSION = "1.1.0"
+AGENT_VERSION = "1.3.0"
 DEFAULT_CONFIG = "/etc/beldex-agent.json"
 
 DEFAULTS = {
@@ -61,21 +63,49 @@ def log(msg):
     sys.stderr.flush()
 
 
-def run(cmd, timeout=10):
+def run(cmd, timeout=10, with_stderr=False):
     try:
         out = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout,
-                             universal_newlines=True)
-        return out.returncode, out.stdout
-    except (OSError, subprocess.SubprocessError):
-        return None, ""
+                             universal_newlines=True, errors="replace")
+        return (out.returncode, out.stdout, out.stderr) if with_stderr else (out.returncode, out.stdout)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return (None, "", "") if with_stderr else (None, "")
 
 
 def read(path, default=None):
+    # Explicit encoding: under systemd on Python 3.6 the locale is "C" (ASCII),
+    # and a non-ASCII mount point or OS name would otherwise raise.
     try:
-        with open(path) as f:
+        with open(path, encoding="utf-8", errors="replace") as f:
             return f.read().strip()
     except OSError:
         return default
+
+
+def to_int(text, base=10):
+    """int() for /proc and /sys values that may be empty or not a number."""
+    try:
+        return int(str(text).strip(), base)
+    except (TypeError, ValueError):
+        return None
+
+
+def as_list(value):
+    """A config value that should be a list; a single string means one item."""
+    if value is None or value is False:
+        return []
+    if isinstance(value, str):
+        return [value] if value.strip() else []
+    if isinstance(value, (list, tuple)):
+        return list(value)
+    return []
+
+
+def get_interval(cfg):
+    try:
+        return max(10, int(cfg.get("interval", 60)))
+    except (TypeError, ValueError):
+        return 60
 
 
 # ---------------------------------------------------------------- host
@@ -87,7 +117,10 @@ def host_info(cfg):
     info["os"] = m.group(1) if m else None
     info["kernel"] = os.uname().release
     up = read("/proc/uptime")
-    info["uptime_sec"] = int(float(up.split()[0])) if up else None
+    try:
+        info["uptime_sec"] = int(float(up.split()[0])) if up else None
+    except (ValueError, IndexError):
+        info["uptime_sec"] = None
     info["cpus"] = os.cpu_count()
     try:
         info["load"] = [round(x, 2) for x in os.getloadavg()]
@@ -107,8 +140,9 @@ def meminfo():
     vals = {}
     for line in raw.splitlines():
         parts = line.split()
-        if len(parts) >= 2:
-            vals[parts[0].rstrip(":")] = int(parts[1]) * 1024
+        kb = to_int(parts[1]) if len(parts) >= 2 else None
+        if kb is not None:
+            vals[parts[0].rstrip(":")] = kb * 1024
     if "MemTotal" not in vals:
         return None
     return {
@@ -127,18 +161,19 @@ def disks(spec):
             parts = line.split()
             if len(parts) < 3:
                 continue
-            dev, mnt, fstype = parts[0], parts[1].replace("\\040", " "), parts[2]
+            # /proc/mounts escapes space, tab, newline and backslash as \NNN (octal)
+            dev, mnt, fstype = parts[0], re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), parts[1]), parts[2]
             if fstype not in REAL_FS or mnt.startswith("/snap") or dev in seen:
                 continue
             seen.add(dev)
             mounts.append(mnt)
     else:
-        mounts = list(spec)
+        mounts = [m for m in as_list(spec) if isinstance(m, str)]
     out = []
     for mnt in mounts:
         try:
             st = os.statvfs(mnt)
-        except OSError:
+        except (OSError, ValueError):
             continue
         total = st.f_blocks * st.f_frsize
         free = st.f_bavail * st.f_frsize
@@ -165,11 +200,12 @@ def iface_counters(name):
     rx = read(base + "/statistics/rx_bytes")
     tx = read(base + "/statistics/tx_bytes")
     flags = read(base + "/flags")
+    flags = to_int(flags, 16)
     return {
-        "rx_bytes": int(rx) if rx else None,
-        "tx_bytes": int(tx) if tx else None,
+        "rx_bytes": to_int(rx),
+        "tx_bytes": to_int(tx),
         # TUN devices report operstate "unknown" even when up, so use IFF_UP.
-        "up": bool(int(flags, 16) & 0x1) if flags else None,
+        "up": bool(flags & 0x1) if flags is not None else None,
     }
 
 
@@ -203,13 +239,16 @@ def services(cfg):
         for u in list_units():
             if AUTO_UNIT_RE.match(u) or (role_re and role_re.match(u)):
                 names.append(u)
-    elif isinstance(spec, list):
-        names = list(spec)
-    for extra in cfg.get("extra_services") or []:
+    else:
+        names = as_list(spec)
+    for extra in as_list(cfg.get("extra_services")):
         if extra not in names:
             names.append(extra)
     out = []
     for name in names:
+        if not isinstance(name, str) or not name.strip():
+            continue
+        name = name.strip()
         unit = name if "." in name else name + ".service"
         code, text = run(["systemctl", "show", unit, "-p", "ActiveState", "-p", "SubState",
                           "-p", "NRestarts", "-p", "LoadState"], 5)
@@ -228,26 +267,31 @@ def services(cfg):
 
 
 def containers(cfg):
-    names = cfg.get("containers") or []
+    names = [n.strip() for n in as_list(cfg.get("containers")) if isinstance(n, str) and n.strip()]
     if not names:
         return []
-    code, out = run(["docker", "inspect"] + list(names), 15)
+    # --type: an image or volume with the same name is not the container
+    code, out, err = run(["docker", "inspect", "--type", "container"] + names, 15, with_stderr=True)
+    # No daemon or no permission is not "the container is gone".
+    reachable = code is not None and not re.search(r"cannot connect|permission denied|is the docker daemon running", err, re.I)
     found = {}
     if out.strip():
         try:
             for c in json.loads(out):
+                if not isinstance(c, dict):
+                    continue
                 st = c.get("State") or {}
                 found[(c.get("Name") or "").lstrip("/")] = {
                     "status": st.get("Status"),
                     "health": (st.get("Health") or {}).get("Status"),
                     "restarts": c.get("RestartCount"),
                 }
-        except ValueError:
+        except (ValueError, TypeError, AttributeError):
             pass
     result = []
     for n in names:
         entry = {"name": n}
-        entry.update(found.get(n, {"status": "missing" if code is not None else "docker unavailable"}))
+        entry.update(found.get(n, {"status": "missing" if reachable else "docker unavailable"}))
         result.append(entry)
     return result
 
@@ -268,9 +312,14 @@ def rpc(url, method, params=None, timeout=6):
     endpoint = url.rstrip("/") + "/json_rpc"
     req = urllib.request.Request(endpoint, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=timeout) as r:
-        data = json.loads(r.read().decode())
-    if "error" in data:
-        raise RuntimeError("RPC error: %s" % data["error"].get("message"))
+        data = json.loads(r.read(8 * 1024 * 1024).decode("utf-8", "replace"))
+    if not isinstance(data, dict):
+        raise RuntimeError("unexpected RPC answer")
+    if data.get("error"):
+        err = data["error"]
+        raise RuntimeError("RPC error: %s" % (err.get("message") if isinstance(err, dict) else err))
+    if not isinstance(data.get("result"), dict):
+        raise RuntimeError("RPC answer has no result")
     return data["result"]
 
 
@@ -290,7 +339,7 @@ def beldexd(cfg):
         else:
             urls = []
     else:
-        urls = list(spec or [])
+        urls = [u for u in as_list(spec) if isinstance(u, str) and u.strip()]
     out = []
     for url in urls:
         entry = {"rpc": url, "ok": False}
@@ -355,10 +404,21 @@ def dns_cname(server, name, timeout=3.0):
         ms = int((time.time() - t0) * 1000)
     finally:
         s.close()
+    try:
+        target = _dns_first_cname(data, qid)
+        rcode = data[3] & 0xF
+    except (IndexError, struct.error):
+        # cut-off or garbled packet: say so instead of "index out of range"
+        raise RuntimeError("truncated or malformed DNS response (%d bytes)" % len(data))
+    return target, ms, rcode
+
+
+def _dns_first_cname(data, qid):
     rid, flags, qd, an = struct.unpack(">HHHH", data[:8])
     if rid != qid:
         raise RuntimeError("mismatched DNS response id")
-    rcode = flags & 0xF
+    if not flags & 0x8000:
+        raise RuntimeError("not a DNS response")
     off = 12
     for _ in range(qd):
         _, off = _dns_name(data, off)
@@ -368,10 +428,12 @@ def dns_cname(server, name, timeout=3.0):
         rtype, _, _, rdlen = struct.unpack(">HHIH", data[off:off + 10])
         off += 10
         if rtype == 5:
+            if off + rdlen > len(data):
+                raise IndexError("CNAME data beyond the packet")
             target, _ = _dns_name(data, off)
-            return target, ms, rcode
+            return target
         off += rdlen
-    return None, ms, rcode
+    return None
 
 
 def find_belnet_iface():
@@ -391,11 +453,13 @@ def belnet(cfg, svc_list):
     if spec is None or spec is False:
         return None
     if spec == "auto":
-        has_unit = any(s["name"].startswith("belnet") for s in svc_list)
+        has_unit = any(str(s.get("name", "")).startswith("belnet") for s in svc_list)
         if cfg.get("role") not in ("exitnode", "masternode") and not has_unit:
             return None
         spec = {}
-    dns = spec.get("dns", "127.3.2.1")
+    if not isinstance(spec, dict):  # e.g. "belnet": true
+        spec = {}
+    dns = str(spec.get("dns") or "127.3.2.1")
     iface = spec.get("iface") or find_belnet_iface()
     is_exit = spec.get("exit", cfg.get("role") == "exitnode")
     out = {"dns_server": dns, "exit": bool(is_exit), "iface": iface}
@@ -424,12 +488,22 @@ def http_checks(cfg):
     if not cfg.get("tls_verify", True):
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
-    for c in cfg.get("http_checks") or []:
+    for c in as_list(cfg.get("http_checks")):
+        if isinstance(c, str):
+            c = {"url": c}
+        if not isinstance(c, dict):
+            continue
         entry = {"name": c.get("name") or c.get("url"), "url": c.get("url"), "ok": False}
         t0 = time.time()
         try:
+            if not re.match(r"^https?://", str(c.get("url") or ""), re.I):
+                raise ValueError("url must start with http:// or https://")
+            try:
+                timeout = min(60.0, max(1.0, float(c.get("timeout", 10))))
+            except (TypeError, ValueError):
+                timeout = 10.0
             req = urllib.request.Request(c["url"], headers={"User-Agent": "beldex-agent/" + AGENT_VERSION})
-            with urllib.request.urlopen(req, timeout=c.get("timeout", 10), context=ctx) as r:
+            with urllib.request.urlopen(req, timeout=timeout, context=ctx) as r:
                 body = r.read(512 * 1024).decode("utf-8", "replace")
                 entry["status"] = r.status
                 entry["ok"] = 200 <= r.status < 400 and (not c.get("contains") or c["contains"] in body)
@@ -438,6 +512,7 @@ def http_checks(cfg):
         except urllib.error.HTTPError as e:
             entry["status"] = e.code
             entry["error"] = "HTTP %d" % e.code
+            e.close()
         except Exception as e:
             entry["error"] = str(e)[:200]
         entry["ms"] = int((time.time() - t0) * 1000)
@@ -449,7 +524,7 @@ def http_checks(cfg):
 
 def collect(cfg):
     report = {"agent_version": AGENT_VERSION, "role": cfg.get("role", "server"),
-              "interval": max(10, int(cfg.get("interval", 60))), "errors": {}}
+              "interval": get_interval(cfg), "errors": {}}
     sections = [
         ("host", lambda: host_info(cfg)),
         ("services", lambda: services(cfg)),
@@ -473,6 +548,38 @@ def collect(cfg):
     return report
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Never follow a redirect with the report: urllib would repeat the request,
+    token included, at whatever address the answer names (and as a GET)."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def monitor_tls_context(cfg):
+    """TLS settings for the connection to the monitor."""
+    ctx = ssl.create_default_context()
+    # At least TLS 1.2. TLS 1.3 is used whenever both ends have it (not forced: old distros lack it),
+    # and with OpenSSL 3.5 or newer its key exchange is the hybrid post-quantum X25519MLKEM768
+    # that the monitor's Caddy proxy accepts.
+    if hasattr(ssl, "TLSVersion"):
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    else:  # Python 3.6
+        ctx.options |= ssl.OP_NO_SSLv3 | ssl.OP_NO_TLSv1 | ssl.OP_NO_TLSv1_1
+    if not cfg.get("tls_verify", True):
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+    return ctx
+
+
+def tls_library():
+    """The TLS library in use, and whether it can do the post-quantum key exchange."""
+    name = ssl.OPENSSL_VERSION
+    pq = name.startswith("OpenSSL") and ssl.OPENSSL_VERSION_INFO[:2] >= (3, 5)
+    return "%s (%s)" % (name, "offers the post-quantum key exchange X25519MLKEM768" if pq
+                        else "no post-quantum key exchange: that needs OpenSSL 3.5 or newer")
+
+
 def send(cfg, report):
     url = cfg["monitor_url"].rstrip("/") + "/api/agent/report"
     req = urllib.request.Request(url, data=json.dumps(report).encode(), method="POST", headers={
@@ -480,22 +587,84 @@ def send(cfg, report):
         "Authorization": "Bearer " + cfg["token"],
         "User-Agent": "beldex-agent/" + AGENT_VERSION,
     })
-    ctx = ssl.create_default_context()
-    if not cfg.get("tls_verify", True):
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
-    with urllib.request.urlopen(req, timeout=20, context=ctx if url.startswith("https") else None) as r:
-        return json.loads(r.read().decode() or "{}")
+    opener = urllib.request.build_opener(_NoRedirect, urllib.request.HTTPSHandler(context=monitor_tls_context(cfg)))
+    with opener.open(req, timeout=20) as r:
+        try:
+            data = json.loads(r.read(1024 * 1024).decode("utf-8", "replace") or "{}")
+        except ValueError:
+            raise RuntimeError("the answer is not from a Beldex Ops Monitor (HTTP %d, not JSON) - check monitor_url" % r.status)
+        return data
+
+
+def http_error_text(e):
+    """One line for a refused report: status, where a redirect points, the monitor's message."""
+    text = "HTTP %d" % e.code
+    try:
+        if 300 <= e.code < 400:
+            where = e.headers.get("Location") if e.headers else None
+            return text + " redirect%s - set monitor_url to the final address (the report was not delivered)" % (
+                " to %s" % where[:200] if where else "")
+        body = e.read(2048).decode("utf-8", "replace")
+        try:
+            parsed = json.loads(body)
+            if isinstance(parsed, dict) and parsed.get("error"):
+                body = str(parsed["error"])
+        except ValueError:
+            pass
+        body = " ".join(body.encode("ascii", "replace").decode().split())[:200]
+        if body and not body.startswith("<"):
+            text += " " + body
+        if e.code in (401, 403):
+            text += " - check the token (regenerate it on the server's page in the dashboard)"
+    except Exception:  # a half-read error body must not hide the status
+        pass
+    finally:
+        try:
+            e.close()
+        except Exception:
+            pass
+    return text
+
+
+def monitor_host(url):
+    try:
+        return urllib.parse.urlsplit(url).hostname or ""
+    except ValueError:
+        return ""
+
+
+def is_loopback(host):
+    host = (host or "").strip("[]").lower()
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def insecure_url_warning(url):
+    """A warning when the token would travel unencrypted, else None."""
+    if not str(url).lower().startswith("http://") or is_loopback(monitor_host(url)):
+        return None
+    return ("WARNING: monitor_url is plain http:// - the agent token and every report travel UNENCRYPTED to %s "
+            "and can be read or forged on the way. Use the monitor's https:// address." % (monitor_host(url) or url))
 
 
 def load_config(path):
     cfg = dict(DEFAULTS)
-    with open(path) as f:
-        cfg.update(json.load(f))
+    with open(path, encoding="utf-8-sig") as f:
+        loaded = json.load(f)
+    if not isinstance(loaded, dict):
+        raise ValueError("the config must be a JSON object")
+    cfg.update(loaded)
     if os.environ.get("BELDEX_AGENT_URL"):
         cfg["monitor_url"] = os.environ["BELDEX_AGENT_URL"]
     if os.environ.get("BELDEX_AGENT_TOKEN"):
         cfg["token"] = os.environ["BELDEX_AGENT_TOKEN"]
+    # a stray space or newline around either would make every request fail
+    for key in ("monitor_url", "token"):
+        cfg[key] = cfg[key].strip() if isinstance(cfg.get(key), str) else ""
     return cfg
 
 
@@ -518,6 +687,15 @@ def main():
     if not cfg.get("monitor_url") or not cfg.get("token"):
         log("monitor_url and token must be set in %s" % args.config)
         return 2
+    if not re.match(r"^https?://[^/]", cfg["monitor_url"], re.I):
+        log("monitor_url must be the monitor's address starting with https:// (got %r)" % cfg["monitor_url"][:100])
+        return 2
+    warning = insecure_url_warning(cfg["monitor_url"])
+    if warning:
+        log(warning)
+    if not cfg.get("tls_verify", True) and cfg["monitor_url"].lower().startswith("https://"):
+        log("WARNING: tls_verify is off - the monitor's certificate is not checked, so the token is not protected "
+            "against interception. Turn it back on once the monitor has a valid certificate.")
     if args.test:
         rep = collect(cfg)
         try:
@@ -525,7 +703,7 @@ def main():
             log("report accepted by %s" % cfg["monitor_url"])
             return 0
         except urllib.error.HTTPError as e:
-            log("monitor rejected report: HTTP %d %s" % (e.code, e.read().decode()[:200]))
+            log("monitor rejected report: %s" % http_error_text(e))
         except Exception as e:
             log("could not reach monitor: %s" % e)
         return 1
@@ -536,27 +714,34 @@ def main():
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
 
-    interval = max(10, int(cfg.get("interval", 60)))
+    interval = get_interval(cfg)
     log("started v%s, reporting to %s every %ds" % (AGENT_VERSION, cfg["monitor_url"], interval))
+    log("TLS library: %s" % tls_library())
     failures = 0
     while RUNNING:
-        t0 = time.time()
+        # Monotonic clock: a wall-clock step (NTP correction, manual change) must
+        # neither stretch the pause between reports nor end it early.
+        t0 = time.monotonic()
         try:
             send(cfg, collect(cfg))
             if failures:
-                log("monitor reachable again")
+                log("monitor reachable again after %d failed report(s)" % failures)
             failures = 0
         except urllib.error.HTTPError as e:
             failures += 1
-            log("monitor rejected report: HTTP %d" % e.code)
+            text = http_error_text(e)
+            if failures in (1, 5) or failures % 60 == 0:
+                log("monitor rejected report (%d in a row): %s" % (failures, text))
         except Exception as e:
             failures += 1
             if failures in (1, 5) or failures % 60 == 0:
                 log("send failed (%d in a row): %s" % (failures, e))
-        sleep_for = max(5, interval - (time.time() - t0))
-        end = time.time() + sleep_for
-        while RUNNING and time.time() < end:
-            time.sleep(min(1.0, end - time.time()))
+        end = time.monotonic() + max(5, interval - (time.monotonic() - t0))
+        while RUNNING:
+            left = end - time.monotonic()
+            if left <= 0:
+                break
+            time.sleep(min(1.0, left))
     return 0
 
 

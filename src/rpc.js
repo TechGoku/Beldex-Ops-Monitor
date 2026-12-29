@@ -1,4 +1,4 @@
-import { httpRequest, errMsg } from './util.js';
+import { httpRequest, errMsg, redactUrl } from './util.js';
 
 /**
  * Beldex daemon JSON-RPC client.
@@ -75,7 +75,8 @@ export class RpcPool {
         return { ...r, endpoint: ep };
       } catch (e) {
         this.lastErrors[ep] = errMsg(e);
-        errors.push(`${ep}: ${errMsg(e)}`);
+        // This text reaches alerts, the event log and notifications: no credentials in it.
+        errors.push(`${redactUrl(ep)}: ${errMsg(e)}`);
       }
     }
     if (!errors.length) throw new Error('No RPC endpoints configured');

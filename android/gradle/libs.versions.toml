@@ -1,0 +1,33 @@
+# All version numbers of the Android app in one place.
+
+[versions]
+# Android Gradle Plugin. 9.1.x needs Gradle 9.3.1 or newer (gradle/wrapper/gradle-wrapper.properties)
+# and JDK 17 or newer; bump the two together.
+agp = "9.1.1"
+
+# android-browser-helper: LauncherActivity / TwaLauncher (Trusted Web Activity) and the
+# notification delegation service. LauncherActivity.java and the manifest name classes and
+# meta-data keys of this library: read its release notes before bumping.
+# https://maven.google.com/web/index.html#com.google.androidbrowserhelper:androidbrowserhelper
+androidBrowserHelper = "2.8.0"
+
+# BiometricPrompt for the app lock.
+androidxBiometric = "1.4.0"
+# Themes and window-inset helpers. Not lower than what android-browser-helper itself asks for.
+androidxAppcompat = "1.7.0"
+androidxCore = "1.17.0"
+
+junit = "4.13.2"
+# Runs the activities on the JVM for the unit tests (no device needed).
+robolectric = "4.16.1"
+
+[libraries]
+androidbrowserhelper = { module = "com.google.androidbrowserhelper:androidbrowserhelper", version.ref = "androidBrowserHelper" }
+androidx-biometric = { module = "androidx.biometric:biometric", version.ref = "androidxBiometric" }
+androidx-appcompat = { module = "androidx.appcompat:appcompat", version.ref = "androidxAppcompat" }
+androidx-core = { module = "androidx.core:core", version.ref = "androidxCore" }
+junit = { module = "junit:junit", version.ref = "junit" }
+robolectric = { module = "org.robolectric:robolectric", version.ref = "robolectric" }
+
+[plugins]
+android-application = { id = "com.android.application", version.ref = "agp" }

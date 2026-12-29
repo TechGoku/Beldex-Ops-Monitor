@@ -1,7 +1,21 @@
+import crypto from 'node:crypto';
 import webpush from 'web-push';
-import { httpRequest, httpDeliver, errMsg, sha256, SEV } from '../util.js';
+import { httpRequest, httpDeliver, errMsg, sha256, safeEqual, SEV } from '../util.js';
 
 const ICON = { crit: '🔴', warn: '🟠', info: '🔵', ok: '🟢' };
+const SEV_WORD = { crit: 'Critical', warn: 'Warning', info: 'Info', ok: 'OK' };
+const KIND_WORD = { fire: 'New alert', escalate: 'Escalated', remind: 'Reminder', resolve: 'Recovered', event: 'Event', digest: 'Digest', summary: 'Daily summary', test: 'Test' };
+// What to do about the Slack errors people actually run into.
+const SLACK_HINT = {
+  not_in_channel: 'invite the app to the channel (/invite @your-app)',
+  channel_not_found: 'check the channel, and invite the app if the channel is private',
+  invalid_auth: 'the bot token is wrong or was revoked',
+  token_revoked: 'the bot token was revoked',
+  account_inactive: 'the app was removed from the workspace',
+  missing_scope: 'add the chat:write scope and reinstall the app',
+  is_archived: 'the channel is archived',
+};
+const SLACK_MAX_AGE_SEC = 300;
 
 export function inQuietHours(qh, date = new Date()) {
   if (!qh || !qh.enabled) return false;
@@ -19,10 +33,47 @@ function escHtml(s) {
   return String(s).replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
 }
 
+/** Slack mrkdwn uses the same three entities; unescaped, "<!channel>" from a host name would ping everyone. */
+const escMrkdwn = escHtml;
+
+/** Escaped mrkdwn of at most `max` characters (escaping makes text longer, so cut first). */
+function mrkdwnFit(s, max) {
+  let raw = String(s ?? '');
+  let out = escMrkdwn(raw);
+  while (out.length > max) {
+    raw = raw.slice(0, Math.max(0, Math.floor(raw.length * 0.9) - 1));
+    out = `${escMrkdwn(raw)}…`;
+  }
+  return out;
+}
+
+/**
+ * True when `signature` is Slack's for this request: "v0=" + HMAC-SHA256(signing secret,
+ * "v0:<timestamp>:<raw body>"). Old (or future-dated) timestamps are refused so a captured
+ * request cannot be replayed later.
+ */
+export function verifySlackSignature(secret, timestamp, rawBody, signature, now = Date.now()) {
+  if (!secret || !/^\d{1,12}$/.test(String(timestamp ?? ''))) return false;
+  if (Math.abs(now / 1000 - Number(timestamp)) > SLACK_MAX_AGE_SEC) return false;
+  const want = `v0=${crypto.createHmac('sha256', secret).update(`v0:${timestamp}:`).update(rawBody).digest('hex')}`;
+  return safeEqual(String(signature ?? ''), want);
+}
+
+/** Does a Slack request come from the configured channel ("C0123…" or "#name")? */
+export function slackChannelMatches(configured, id, name) {
+  if (!configured) return false;
+  return configured.startsWith('#') ? !!name && configured === `#${name}` : configured === id;
+}
+
 export class Notifier {
-  constructor(store, { publicUrl = '', vapidSubject = 'mailto:admin@localhost', log = console, pushAgent = null, telegramBase = 'https://api.telegram.org' } = {}) {
+  constructor(store, {
+    publicUrl = '', vapidSubject = 'mailto:admin@localhost', log = console, pushAgent = null,
+    telegramBase = 'https://api.telegram.org', slackBase = 'https://slack.com/api', slackHooksBase = 'https://hooks.slack.com/',
+  } = {}) {
     this.store = store;
     this.telegramBase = telegramBase;
+    this.slackBase = slackBase;
+    this.slackHooksBase = slackHooksBase; // tests only: where Slack's response_url may point
     this.pushAgent = pushAgent; // tests only: https.Agent for a local push endpoint
     // Desktop app / open dashboards listening on the live stream (wired up by the server).
     this.live = { count: () => 0, emit: () => {} };
@@ -79,6 +130,7 @@ export class Notifier {
     if (want('desktop')) jobs.push(['desktop', this.sendLive(msg)]);
     if (want('ntfy')) jobs.push(['ntfy', this.sendNtfy(msg)]);
     if (want('telegram')) jobs.push(['telegram', this.sendTelegram(msg)]);
+    if (want('slack')) jobs.push(['slack', this.sendSlack(msg)]);
     if (want('webhook')) jobs.push(['webhook', this.sendWebhook(msg)]);
     const results = {};
     await Promise.all(jobs.map(async ([ch, p]) => {
@@ -197,14 +249,80 @@ export class Notifier {
     return 'ok';
   }
 
+  async slackApi(method, params) {
+    const c = this.settings.slack;
+    if (!c.botToken) throw new Error('Slack bot token not set');
+    const res = await httpDeliver(`${this.slackBase}/${method}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json; charset=utf-8', authorization: `Bearer ${c.botToken}` },
+      body: JSON.stringify(params),
+      timeoutMs: 10000,
+    });
+    let json;
+    try { json = JSON.parse(res.body); } catch { throw new Error(`Slack: HTTP ${res.status}`); }
+    // Slack answers 200 with ok:false when it refuses a call.
+    if (!json.ok) {
+      const name = typeof json.error === 'string' ? json.error.slice(0, 80) : `HTTP ${res.status}`;
+      throw new Error(`Slack: ${name}${SLACK_HINT[name] ? ` — ${SLACK_HINT[name]}` : ''}`);
+    }
+    return json;
+  }
+
+  /** Block Kit message: header, text, a context line and buttons. */
+  slackBlocks(msg) {
+    const icon = ICON[msg.severity] || '';
+    const blocks = [{ type: 'header', text: { type: 'plain_text', text: `${icon} ${msg.title}`.trim().slice(0, 150), emoji: true } }];
+    if (msg.body) blocks.push({ type: 'section', text: { type: 'mrkdwn', text: mrkdwnFit(msg.body, 2900) } });
+    const ts = Math.floor(Date.now() / 1000);
+    const about = [SEV_WORD[msg.severity], KIND_WORD[msg.kind], 'Beldex Ops Monitor', `<!date^${ts}^{date_short_pretty} {time}|${new Date(ts * 1000).toISOString()}>`];
+    blocks.push({ type: 'context', elements: [{ type: 'mrkdwn', text: about.filter(Boolean).join(' · ') }] });
+    const buttons = [];
+    // Nothing to acknowledge once the alert has cleared.
+    if (msg.alertId && msg.kind !== 'resolve' && String(msg.alertId).length <= 2000) {
+      buttons.push({ type: 'button', action_id: 'ack', style: 'primary', text: { type: 'plain_text', text: 'Acknowledge' }, value: String(msg.alertId) });
+      buttons.push({ type: 'button', action_id: 'snooze', text: { type: 'plain_text', text: 'Snooze 1 h' }, value: String(msg.alertId) });
+    }
+    const link = this.absUrl(msg.url);
+    if (link) buttons.push({ type: 'button', action_id: 'open', text: { type: 'plain_text', text: 'Open monitor' }, url: link });
+    if (buttons.length) blocks.push({ type: 'actions', elements: buttons });
+    return blocks;
+  }
+
+  async sendSlack(msg) {
+    const c = this.settings.slack;
+    if (!c.channel) throw new Error('Slack channel not set');
+    await this.slackApi('chat.postMessage', {
+      channel: c.channel,
+      // Shown in notifications and by clients that cannot render blocks.
+      text: mrkdwnFit(`${ICON[msg.severity] || ''} ${msg.title}${msg.body ? ` — ${msg.body}` : ''}`.trim(), 2900),
+      blocks: this.slackBlocks(msg),
+      unfurl_links: false,
+      unfurl_media: false,
+    });
+    return 'ok';
+  }
+
+  /**
+   * Answer a slash command or button later, through the response_url Slack sent with it.
+   * Only ever posts to Slack's own hooks host, whatever the request said.
+   */
+  async slackRespond(responseUrl, body) {
+    let u;
+    try { u = new URL(String(responseUrl)); } catch { throw new Error('Slack response_url is not a URL'); }
+    if (!u.href.startsWith(this.slackHooksBase)) throw new Error('Slack response_url is not on hooks.slack.com');
+    const res = await httpDeliver(u.href, { method: 'POST', headers: { 'content-type': 'application/json; charset=utf-8' }, body: JSON.stringify(body), timeoutMs: 10000 });
+    if (res.status >= 300) throw new Error(`Slack: HTTP ${res.status}: ${res.body.slice(0, 200)}`);
+  }
+
   async sendWebhook(msg) {
     const c = this.settings.webhook;
     if (!c.url) throw new Error('Webhook URL not set');
     const link = this.absUrl(msg.url);
     const line = `${ICON[msg.severity] || ''} **${msg.title}**\n${msg.body || ''}${link ? `\n${link}` : ''}`;
     let body;
-    if (c.format === 'discord') body = { content: line.slice(0, 1900) };
-    else if (c.format === 'slack') body = { text: line.replace(/\*\*/g, '*') };
+    // Names and messages come from monitored hosts: they must not be able to ping @everyone / <!channel>.
+    if (c.format === 'discord') body = { content: line.slice(0, 1900), allowed_mentions: { parse: [] } };
+    else if (c.format === 'slack') body = { text: `${ICON[msg.severity] || ''} *${mrkdwnFit(msg.title, 300)}*\n${mrkdwnFit(msg.body || '', 2900)}${link ? `\n${link}` : ''}` };
     else body = { title: msg.title, body: msg.body, severity: msg.severity, kind: msg.kind, url: link, alertId: msg.alertId || null, targetId: msg.targetId || null, ts: Date.now() };
     const res = await httpDeliver(c.url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), timeoutMs: 10000 });
     if (res.status >= 300) throw new Error(`HTTP ${res.status}: ${res.body.slice(0, 200)}`);
@@ -275,11 +393,108 @@ export class TelegramCommands {
       if (cmd === '/pause') return await this.reply(this.h.pause(Number(arg) || 60));
       if (cmd === '/resume') return await this.reply(this.h.resume());
       if (cmd === '/check') { await this.h.checkNow(); return await this.reply(this.h.status()); }
-      return await this.reply('<b>Beldex Ops Monitor</b>\n/status — overview\n/alerts — open alerts\n/ack — acknowledge all\n/pause [min] — pause notifications\n/resume — resume\n/check — run checks now');
+      return await this.reply(this.h.help());
     } catch (e) {
       this.log.warn(`[telegram] command failed: ${errMsg(e)}`);
     }
   }
 }
 
-export { escHtml };
+/**
+ * Slack slash command and message buttons. The server verifies Slack's signature and hands
+ * the request over; like the Telegram bot, only the configured channel is obeyed.
+ */
+export class SlackCommands {
+  constructor(notifier, handlers, log = console) {
+    this.n = notifier;
+    this.h = handlers;
+    this.log = log;
+  }
+
+  get config() {
+    return this.n.settings.slack;
+  }
+
+  /** Requests are served only once Slack is switched on and can be verified. */
+  enabled() {
+    const c = this.config;
+    return !!(c.enabled && c.commands && c.signingSecret);
+  }
+
+  verify(headers, rawBody, now = Date.now()) {
+    return verifySlackSignature(this.config.signingSecret, headers['x-slack-request-timestamp'], rawBody, headers['x-slack-signature'], now);
+  }
+
+  refusal() {
+    const ch = this.config.channel;
+    const where = !ch ? 'its configured channel (none is set yet)' : ch.startsWith('#') ? ch : /^[CG]/.test(ch) ? `<#${ch}>` : 'its configured conversation';
+    return `This monitor only takes commands in ${where}.`;
+  }
+
+  /** Run `make` and post what it returns to the request's response_url. Never throws. */
+  async later(responseUrl, make) {
+    try {
+      await this.n.slackRespond(responseUrl, await make());
+    } catch (e) {
+      this.log.warn(`[slack] ${errMsg(e)}`);
+    }
+  }
+
+  /**
+   * Slash command (the form fields Slack posts). Returns the JSON to answer with right away:
+   * Slack waits 3 seconds at most, so a full check is answered later.
+   */
+  command(form) {
+    const say = (text, everyone = false) => ({ response_type: everyone ? 'in_channel' : 'ephemeral', text });
+    if (!slackChannelMatches(this.config.channel, form.channel_id, form.channel_name)) return say(this.refusal());
+    const words = String(form.text || '').trim().toLowerCase().split(/\s+/);
+    const who = /^[UW][A-Z0-9]{2,20}$/.test(form.user_id) ? ` (<@${form.user_id}>)` : '';
+    const slash = /^\/[\w-]{1,32}$/.test(form.command) ? form.command : '/beldex';
+    switch (words[0] || 'status') {
+      case 'status': return say(this.h.status());
+      case 'alerts': return say(this.h.alerts());
+      // Changes are answered in the channel, so the team sees who did what.
+      case 'ack': return say(this.h.ackAll() + who, true);
+      case 'pause': return say(this.h.pause(Number(words[1]) || 60) + who, true);
+      case 'resume': return say(this.h.resume() + who, true);
+      case 'check':
+        this.later(form.response_url, async () => {
+          try {
+            await this.h.checkNow();
+            return { ...say(this.h.status()), replace_original: true };
+          } catch (e) {
+            this.log.warn(`[slack] check failed: ${errMsg(e)}`);
+            return { ...say('The check run failed — see the monitor log.'), replace_original: true };
+          }
+        });
+        return say('⏳ Running all checks…');
+      default: return say(`${this.h.help((c) => `\`${slash} ${c}\``)}\n\`${slash} help\` — this list`);
+    }
+  }
+
+  /**
+   * A button on one of our messages (the decoded `payload`). The answer goes to the
+   * response_url: the message loses its buttons and says who did what.
+   */
+  action(p) {
+    const act = p && p.type === 'block_actions' && Array.isArray(p.actions) ? p.actions[0] : null;
+    if (!act || !['ack', 'snooze'].includes(act.action_id)) return; // "Open monitor" is a plain link
+    if (!slackChannelMatches(this.config.channel, p.channel?.id, p.channel?.name)) {
+      this.later(p.response_url, () => ({ response_type: 'ephemeral', replace_original: false, text: this.refusal() }));
+      return;
+    }
+    const snoozeMin = act.action_id === 'snooze' ? 60 : 0;
+    const ok = this.h.ack(String(act.value || ''), snoozeMin);
+    const who = /^[UW][A-Z0-9]{2,20}$/.test(p.user?.id) ? `<@${p.user.id}>` : 'someone';
+    const note = !ok ? 'ℹ️ This alert is no longer open' : snoozeMin ? `😴 Snoozed for 1 h by ${who}` : `✅ Acknowledged by ${who}`;
+    const blocks = (Array.isArray(p.message?.blocks) ? p.message.blocks : [])
+      .filter((b) => b && typeof b === 'object')
+      .map((b) => (b.type === 'actions' ? { ...b, elements: (Array.isArray(b.elements) ? b.elements : []).filter((e) => !['ack', 'snooze'].includes(e?.action_id)) } : b))
+      .filter((b) => b.type !== 'actions' || b.elements.length)
+      .slice(0, 48);
+    blocks.push({ type: 'context', elements: [{ type: 'mrkdwn', text: note }] });
+    this.later(p.response_url, () => ({ replace_original: true, text: typeof p.message?.text === 'string' ? p.message.text : note, blocks }));
+  }
+}
+
+export { escHtml, escMrkdwn };

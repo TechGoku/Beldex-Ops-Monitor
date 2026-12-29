@@ -2,6 +2,8 @@
 # 1. cp .env.example .env  and fill it in
 # 2. point MONITOR_DOMAIN's DNS A record at this server, open ports 80/443
 # 3. docker compose up -d --build
+# Or let the installer do all of it, with checks: sudo ./deploy/install.sh
+# (deploy/update.sh updates, deploy/backup.sh saves the data volume.)
 services:
   monitor:
     build: .
@@ -22,7 +24,11 @@ services:
       - "8787"
 
   caddy:
+    # Must be Caddy 2.10 or newer: deploy/Caddyfile relies on its default hybrid post-quantum
+    # key exchange (X25519MLKEM768). "caddy:2" is the newest 2.x; pull_policy keeps an old copy
+    # that happens to be on this server from being used (check: docker compose exec caddy caddy version).
     image: caddy:2
+    pull_policy: always
     restart: unless-stopped
     logging: *logging
     depends_on:

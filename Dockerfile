@@ -1,3 +1,6 @@
+# Node 24 (24.5 or newer) is built with OpenSSL 3.5, so the monitor's own outgoing TLS connections
+# (RPC nodes, explorers, push services, webhooks) offer the hybrid post-quantum key exchange
+# X25519MLKEM768 by default wherever the other side supports it. Keep the base image on 24 or newer.
 FROM node:24-alpine
 
 WORKDIR /app

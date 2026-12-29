@@ -1,5 +1,162 @@
 import { evaluateDaemonInfo } from './daemon.js';
-import { fmtDuration } from '../util.js';
+import { fmtDuration, redactUrl } from '../util.js';
+
+// ------------------------------------------------------------------ report schema
+
+const ROLES = ['masternode', 'exitnode', 'explorer', 'server'];
+const NAME = 120;
+const MESSAGE = 300;
+const LIMITS = { disks: 64, services: 200, containers: 100, beldexd: 16, http: 50 };
+
+class ReportError extends Error {}
+
+const isObj = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
+/** Finite number (numeric strings are accepted), else null. */
+function num(v) {
+  if (typeof v === 'string' && v.trim() !== '') v = Number(v);
+  return typeof v === 'number' && Number.isFinite(v) ? v : null;
+}
+const nonNeg = (v) => { const n = num(v); return n != null && n >= 0 ? n : null; };
+function bool(v) {
+  if (v === true || v === 1 || v === 'true') return true;
+  if (v === false || v === 0 || v === 'false') return false;
+  return null;
+}
+/** Printable text of at most `max` characters, else null. */
+function text(v, max) {
+  if (typeof v !== 'string' && typeof v !== 'number') return null;
+  const s = String(v).replace(/[\u0000-\u001f\u007f]+/g, ' ').trim();
+  return s ? s.slice(0, max) : null;
+}
+/** Copy of `o` without the fields that are null (keeps stored reports small). */
+function compact(o) {
+  return Object.fromEntries(Object.entries(o).filter(([, v]) => v != null));
+}
+function section(body, key, kind) {
+  const v = body[key];
+  if (v == null) return null;
+  if (kind === 'list' ? !Array.isArray(v) : !isObj(v)) throw new ReportError(`${key} must be ${kind === 'list' ? 'a list' : 'an object'}`);
+  return v;
+}
+/**
+ * Entries of a list section as [entry, name, index]. Each must be an object, and have the
+ * text field that names it when `nameField` is given.
+ */
+function entries(parent, key, nameField = null) {
+  const list = section(parent, key, 'list');
+  if (!list) return null;
+  return list.slice(0, LIMITS[key]).map((e, i) => {
+    if (!isObj(e)) throw new ReportError(`${key}[${i}] must be an object`);
+    const name = nameField ? text(e[nameField], NAME) : null;
+    if (nameField && name == null) throw new ReportError(`${key}[${i}].${nameField} is missing`);
+    return [e, name, i];
+  });
+}
+
+const INFO_NUMBERS = ['height', 'target_height', 'outgoing_connections_count', 'incoming_connections_count', 'free_space',
+  'database_size', 'start_time', 'last_storage_server_ping', 'last_belnet_ping', 'tx_pool_size'];
+
+function cleanHost(h) {
+  const load = Array.isArray(h.load) && h.load.length >= 3 ? h.load.slice(0, 3).map(nonNeg) : null;
+  const mem = isObj(h.mem) ? { total: nonNeg(h.mem.total), available: nonNeg(h.mem.available), swap_total: nonNeg(h.mem.swap_total), swap_free: nonNeg(h.mem.swap_free) } : null;
+  const disks = (entries(h, 'disks', 'mount') || []).map(([d, mount]) => {
+    const total = nonNeg(d.total); const used = nonNeg(d.used); const free = nonNeg(d.free);
+    let pct = num(d.pct);
+    if (pct == null && used != null && free != null && used + free > 0) pct = Math.round((1000 * used) / (used + free)) / 10;
+    return pct == null ? null : compact({ mount, total, used, free, pct: Math.min(100, Math.max(0, pct)) });
+  }).filter(Boolean); // a disk without a usable fill level tells us nothing
+  const net = isObj(h.net) && text(h.net.iface, 32) ? compact({ iface: text(h.net.iface, 32), rx_bytes: nonNeg(h.net.rx_bytes), tx_bytes: nonNeg(h.net.tx_bytes) }) : null;
+  const cpus = nonNeg(h.cpus);
+  return compact({
+    hostname: text(h.hostname, NAME),
+    os: text(h.os, NAME),
+    kernel: text(h.kernel, NAME),
+    uptime_sec: nonNeg(h.uptime_sec),
+    cpus: cpus ? Math.round(cpus) : null,
+    load: load && load.every((x) => x != null) ? load : null,
+    mem: mem && mem.total > 0 && mem.available != null ? compact(mem) : null,
+    disks: Array.isArray(h.disks) ? disks : null,
+    net,
+    ntp_synced: bool(h.ntp_synced),
+    reboot_required: bool(h.reboot_required),
+  });
+}
+
+function cleanDaemon(d, rpc) {
+  const out = { rpc: redactUrl(rpc), ok: bool(d.ok) === true };
+  const error = text(d.error, MESSAGE);
+  if (error) out.error = error;
+  if (isObj(d.info)) {
+    const i = d.info;
+    out.info = compact({
+      ...Object.fromEntries(INFO_NUMBERS.map((k) => [k, num(i[k])])),
+      status: text(i.status, 40), nettype: text(i.nettype, 20), version: text(i.version, 40), status_line: text(i.status_line, MESSAGE),
+      offline: bool(i.offline), mainnet: bool(i.mainnet), master_node: bool(i.master_node),
+    });
+  }
+  if (isObj(d.mn)) {
+    const pubkey = text(d.mn.pubkey, 64);
+    out.mn = compact({
+      pubkey: pubkey && /^[0-9a-f]{64}$/.test(pubkey) ? pubkey : null,
+      active: bool(d.mn.active), funded: bool(d.mn.funded), registered: bool(d.mn.registered), error: text(d.mn.error, MESSAGE),
+    });
+  }
+  return out;
+}
+
+function cleanBelnet(b) {
+  return compact({
+    dns_server: text(b.dns_server, NAME), exit: bool(b.exit), iface: text(b.iface, 32),
+    dns_ok: bool(b.dns_ok), address: text(b.address, NAME), dns_ms: nonNeg(b.dns_ms), dns_error: text(b.dns_error, MESSAGE),
+    iface_exists: bool(b.iface_exists), iface_up: bool(b.iface_up), rx_bytes: nonNeg(b.rx_bytes), tx_bytes: nonNeg(b.tx_bytes),
+    ip_forward: bool(b.ip_forward),
+  });
+}
+
+/**
+ * An agent report reduced to the fields and types the agent (agent/beldex-agent.py) sends.
+ * Reports come from other machines and end up in alerts, notifications and the dashboard,
+ * so nothing is stored as received.
+ *
+ * Throws when the structure is wrong: a section of the wrong kind, or a list entry that is
+ * not an object or has no name. Dropping such an entry could hide a failed service, and a
+ * sender like that is broken or not our agent; the caller keeps the last good report.
+ * Everything else is repaired quietly: numbers sent as text are converted, values of the
+ * wrong type and unknown fields are left out, long text and long lists are cut, and
+ * credentials are removed from addresses. Sanitising a sanitised report changes nothing.
+ */
+export function sanitizeReport(body) {
+  if (!isObj(body)) throw new ReportError('report must be an object');
+  const host = section(body, 'host', 'object');
+  const belnet = section(body, 'belnet', 'object');
+  const errors = section(body, 'errors', 'object');
+  const interval = num(body.interval);
+  const out = compact({
+    agent_version: text(body.agent_version, 40),
+    role: ROLES.includes(body.role) ? body.role : null,
+    interval: interval != null && interval > 0 ? Math.min(86400, Math.max(10, Math.round(interval))) : null,
+    time: nonNeg(body.time),
+    errors: errors && Object.fromEntries(Object.entries(errors).slice(0, 16)
+      .map(([k, v]) => [text(k, 40), text(v, MESSAGE)]).filter(([k, v]) => k && v && k !== '__proto__')),
+    host: host && cleanHost(host),
+    services: entries(body, 'services', 'name')?.map(([s, name]) => compact({
+      name, state: text(s.state, 40) || 'unknown', sub: text(s.sub, 60), restarts: nonNeg(s.restarts),
+    })),
+    containers: entries(body, 'containers', 'name')?.map(([c, name]) => compact({
+      name, status: text(c.status, 40), health: text(c.health, 40), restarts: nonNeg(c.restarts),
+    })),
+    beldexd: entries(body, 'beldexd', 'rpc')?.map(([d, rpc]) => cleanDaemon(d, rpc)),
+    http: entries(body, 'http')?.map(([h, , i]) => compact({
+      name: text(h.name, NAME) || redactUrl(text(h.url, NAME) || `check ${i + 1}`),
+      url: text(h.url, MESSAGE) && redactUrl(text(h.url, MESSAGE)),
+      ok: bool(h.ok) === true, status: nonNeg(h.status), error: text(h.error, MESSAGE), ms: nonNeg(h.ms),
+    })),
+  });
+  if (belnet) out.belnet = cleanBelnet(belnet);
+  return out;
+}
+
+// ------------------------------------------------------------------ evaluation
 
 function rate(cur, prev, dtSec) {
   if (cur == null || prev == null || !(dtSec > 0) || cur < prev) return null;
@@ -51,7 +208,7 @@ export function evaluateServer(target, report, ctx) {
   // Resources
   const disks = Array.isArray(host.disks) ? host.disks : [];
   for (const d of disks) {
-    if (d.pct >= th.diskCritPct) P(`disk:${d.mount}`, 'crit', `Disk ${d.mount} ${d.pct.toFixed(0)}% full (${(d.free / 1e9).toFixed(1)} GB free)`);
+    if (d.pct >= th.diskCritPct) P(`disk:${d.mount}`, 'crit', `Disk ${d.mount} ${d.pct.toFixed(0)}% full${d.free != null ? ` (${(d.free / 1e9).toFixed(1)} GB free)` : ''}`);
     else if (d.pct >= th.diskWarnPct) P(`disk:${d.mount}`, 'warn', `Disk ${d.mount} ${d.pct.toFixed(0)}% full`);
   }
   let memPct = null;

@@ -1,13 +1,21 @@
 # Beldex Ops Monitor
 
-One self-hosted monitor for everything you run on Beldex — **masternodes, beldexd daemons, explorers, BelNet exit nodes and the servers under them — on mainnet, testnet and devnet at the same time**, with push notifications on your phone and desktop and controls in your hand (acknowledge, mute, maintenance windows, pause — from the dashboard, the notification itself, the tray icon, or Telegram).
+One self-hosted monitor for everything you run on Beldex — **masternodes, beldexd daemons, explorers, BelNet exit nodes and the servers under them — on mainnet, testnet and devnet at the same time**, with push notifications on your phone and desktop and controls in your hand (acknowledge, mute, maintenance windows, pause — from the dashboard, the notification itself, the tray icon, Slack or Telegram).
 
 - **Web** — the dashboard, from any browser.
-- **Mobile (Android, iOS)** — install the dashboard as an app (home screen icon, full screen, real push notifications even when closed). Pair a phone by scanning a QR code; no password typing.
+- **Mobile (Android, iOS)** — install the dashboard as an app (home screen icon, full screen, real push notifications even when closed), or build the Android app in `android/`. Pair a phone by scanning a QR code; sign in with Face ID or fingerprint.
 - **Desktop (Windows, macOS, Linux)** — a native app with a tray icon that turns orange/red, native notifications, start at login. Or install the web app from Chrome/Edge.
-- **Easy setup** — one-command server install, a setup guide that finds all your masternodes from your wallet address, bulk import (CSV / JSON / plain lists) and export.
+- **Easy setup** — one-command server install, a setup guide that finds all your masternodes from your wallet address, bulk import (CSV / JSON / plain lists), export, and a passphrase-encrypted full backup for moving to another server.
 
-No third-party SaaS. One small Node service (one dependency, `web-push`), a Python agent that needs nothing but the standard library, the web app, and an optional Electron desktop app.
+No third-party SaaS. One small Node service (one dependency, `web-push`), a Python agent that needs nothing but the standard library, the web app, an optional Electron desktop app and an optional Android app.
+
+| Dashboard | Server page |
+|---|---|
+| ![Dashboard with the status overview, group tiles and target cards](docs/screenshots/dashboard-light.jpg) | ![Server page with ring gauges for CPU load, memory and disk](docs/screenshots/server-detail.jpg) |
+
+![The same dashboard on a phone: overview, server page, settings and the dark theme](docs/screenshots/phone.jpg)
+
+Light and dark themes follow the system (or pick one in Settings). The pictures show the built-in demo: `npm install && npm run demo`.
 
 ```
                 ┌──────────────── your phone / desktop (installed PWA) ───────────────┐
@@ -15,7 +23,7 @@ No third-party SaaS. One small Node service (one dependency, `web-push`), a Pyth
                 └───────────────▲──────────────────────────────────────▲──────────────┘
                                 │ HTTPS                                │ push (VAPID, E2E encrypted)
  ┌──────────────────────────────┴──────────────────────────┐           │
- │ Beldex Ops Monitor  (Docker + Caddy, or systemd)        ├───────────┘  + ntfy / Telegram / Discord / Slack
+ │ Beldex Ops Monitor  (Docker + Caddy, or systemd)        ├───────────┘  + ntfy / Telegram / Slack / Discord
  │  • polls Beldex RPC: MN chain state, network majority   │
  │  • HTTP/TCP checks: explorer height + TLS expiry, ports │
  │  • receives agent reports, debounces, alerts            │
@@ -54,7 +62,16 @@ Run it on a **separate small VPS** from the nodes it watches — if it lives on 
 sudo ./deploy/install.sh      # asks for the domain, installs Docker if needed, starts it with HTTPS
 ```
 
-It prints the address and a generated admin password. Open it and follow **Setup guide**: pick networks → paste your wallet address to add all your masternodes → add the explorers with one click → add exit nodes/servers → scan the QR code with your phone.
+It checks the server first (ports 80/443 free, Docker running, the domain's DNS pointing here), then prints the address and a generated admin password. Open it and follow **Setup guide**: pick networks → paste your wallet address to add all your masternodes → add the explorers with one click → add exit nodes/servers → scan the QR code with your phone. Moving from another monitor? Start with **Restore from a backup** instead.
+
+| | |
+|---|---|
+| `sudo ./deploy/install.sh --domain monitor.example.com --email you@example.com --yes` | no questions asked (for automation); `--heartbeat URL` sets the dead-man's switch |
+| `sudo ./deploy/install.sh --local` | trial without a domain: no HTTPS proxy, dashboard on `127.0.0.1:8787` only (reach it through an SSH tunnel). Phone push and fingerprint sign-in need HTTPS, so they are off in this mode |
+| `sudo ./deploy/update.sh` | pull, rebuild, restart and wait until it reports healthy |
+| `sudo ./deploy/backup.sh` | copy the data volume to `./backups/` (contains secrets; mode 600) |
+
+Running the installer again keeps your `.env` and password.
 
 Manual Docker equivalent:
 
@@ -88,7 +105,12 @@ The fastest way is **Import → Find my masternodes**: enter a wallet address (o
 - **CSV** with a header row — `type,name,network,pubkey,url,host,port,role,notes`, plus optional `tags` (separated by `;`) and `public` (`true` = on the status page) (the page has an example button).
 - **JSON** — an export from another Beldex Ops Monitor (optionally applying its settings too).
 
-Imported servers get fresh agent tokens, shown once with their install commands. **Export** (Settings or Import page) downloads targets + non-secret settings; passwords, bot tokens, webhook URLs and ntfy topics never leave the server.
+Imported servers get fresh agent tokens, shown once with their install commands. **Export** (Settings or Import page) offers two files:
+
+- **Targets list** — targets and non-secret settings as plain JSON. Passwords, bot tokens, webhook URLs and ntfy topics are not in it.
+- **Full encrypted backup** — everything needed to rebuild the monitor elsewhere: targets with their agent tokens (agents reconnect without reinstalling), all settings, notification channel credentials and the push keys. It is encrypted with a passphrase you choose (at least 12 characters; AES-256-GCM with a key derived by scrypt). The sign-in passwords, passkeys and history are not included. Without the passphrase the file cannot be read by anyone, including you.
+
+Importing an encrypted backup asks for the passphrase and whether to **merge** it into this monitor or **replace** this monitor's setup with it.
 
 ### One at a time
 
@@ -103,7 +125,7 @@ Imported servers get fresh agent tokens, shown once with their install commands.
   sudo bash install-agent.sh --url https://MONITOR --token <TOKEN> --role exitnode
   ```
 
-  The installer puts `beldex-agent` in `/usr/local/bin`, runs it as an **unprivileged** `beldex-agent` user under a sandboxed systemd unit, sends a test report, and enables it. It auto-detects `beldex*`, `belnet*` and `*storage-server*` units (including `beldex-node@N` multi-MN templates). Options: `--services "nginx.service"`, `--containers "belnet-exit"` (dockerised exit nodes), `--interval 60`. Config lives in `/etc/beldex-agent.json` (see `agent/agent.conf.example.json`); `beldex-agent --print` shows exactly what would be sent.
+  The installer checks that it can reach the monitor, puts `beldex-agent` in `/usr/local/bin`, runs it as an **unprivileged** `beldex-agent` user under a sandboxed systemd unit, sends a test report, and enables it. A new install against a plain `http://` address is refused unless you add `--allow-http`, because the token would travel unencrypted. It auto-detects `beldex*`, `belnet*` and `*storage-server*` units (including `beldex-node@N` multi-MN templates). Options: `--services "nginx.service"`, `--containers "belnet-exit"` (dockerised exit nodes; this adds the agent user to the `docker` group, which is root-equivalent on that host), `--interval 60` (10–3600). Config lives in `/etc/beldex-agent.json` (see `agent/agent.conf.example.json`); `beldex-agent --print` shows exactly what would be sent.
 
   If the agent finds a registered master node on its local beldexd, the server page offers **Track this masternode**.
 
@@ -115,13 +137,21 @@ Imported servers get fresh agent tokens, shown once with their install commands.
 
 The dashboard is a Progressive Web App: installed, it gets its own icon in the app drawer / home screen, opens full screen, and receives **real push notifications while closed** (Android installs it as a WebAPK; iOS 16.4+ as a Home Screen app). To set up a phone without typing passwords: **Settings → Your devices → Show pairing QR code** on your computer, scan it with the phone, and the welcome screen walks it through *Install* and *Enable notifications*. Codes work once and expire after 10 minutes.
 
-Native App Store / Play Store builds would need your own Firebase project and an Apple developer account for push, so they are not included; the installed app gives the same notifications without them.
+### Android app
+
+`android/` is an Android app that wraps the same dashboard (a Trusted Web Activity, so Chrome's background push keeps working). It asks for your monitor's address on first start, and can lock with fingerprint or face. Build it yourself, or take the debug APK attached to a release for a quick try:
+
+```bash
+cd android && ./gradlew assembleDebug        # JDK 17+ and the Android SDK; see android/README.md
+```
+
+Two things depend on your own domain and signing key, and are explained in `android/README.md`: the app shows the browser's address bar until the monitor vouches for it (`ANDROID_CERT_SHA256`, served at `/.well-known/assetlinks.json`), and notifications appear under the app's name only in a build made for your domain (`-PmonitorHost=`). There is no iOS app; on iPhone and iPad use the installed web app above.
 
 ### Desktop (Windows, macOS, Linux)
 
-`desktop/` is an Electron app: enter your monitor's address once, sign in, and it lives in the tray — icon green / orange / red / grey by overall status, the latest alerts and *Pause / Resume / Check now / Start at login* in its menu, native notifications (critical ones stay on screen) that open the right node when clicked, close-to-tray. It receives alerts over the monitor's live stream, so it needs no push service; **Settings → Desktop app** toggles it and sends a test.
+`desktop/` is an Electron app: enter your monitor's address once, sign in, and it lives in the tray — icon green / orange / red / grey by overall status, the latest alerts and *Pause / Resume / Check now / Start at login* in its menu, native notifications (critical ones stay on screen) that open the right node when clicked, close-to-tray. A plain `http://` address needs an explicit confirmation, a "Can't reach your monitor" page retries by itself, and on macOS the tray menu offers **Require Touch ID to open**. It receives alerts over the monitor's live stream, so it needs no push service; **Settings → Desktop app** toggles it and sends a test.
 
-Builds: push a tag (`v1.2.0`) or run the **build** workflow (`.github/workflows/build.yml`) to get a Windows installer, macOS `.dmg` and Linux `AppImage` as artifacts. Locally (Node 22+): `cd desktop && npm install && npm run dist:linux` (or `dist:win` / `dist:mac` on those systems). The builds are unsigned — Windows SmartScreen and macOS Gatekeeper will ask once; add signing secrets to the workflow to sign them. On Linux, `./Beldex-Ops-Monitor-*.AppImage` (needs FUSE 2, or add `--appimage-extract-and-run`).
+Builds: push a tag (`v1.3.0`) and the **build** workflow (`.github/workflows/build.yml`) publishes a GitHub release with the Windows installer, macOS `.dmg`, Linux `AppImage`, the Android debug APK and their SHA-256 sums (a tag with a hyphen, such as `v1.3.0-rc.1`, becomes a pre-release). Running the workflow by hand gives the same files as artifacts. Locally (Node 22+): `cd desktop && npm install && npm run dist:linux` (or `dist:win` / `dist:mac` on those systems). The builds are unsigned — Windows SmartScreen and macOS Gatekeeper will ask once; add signing secrets to the workflow to sign them. On Linux, `./Beldex-Ops-Monitor-*.AppImage` (needs FUSE 2, or add `--appimage-extract-and-run`).
 
 Alternatively, Chrome/Edge can install the web app on the desktop (address bar → install icon) — that uses Web Push instead of the tray app.
 
@@ -140,6 +170,7 @@ Critical alerts are sent with high urgency, vibrate, stay on screen until dismis
 Extra channels (all optional, test buttons in Settings):
 
 - **ntfy** — native Android/iOS app, self-hostable; a good backup to Web Push on phones that kill background browsers.
+- **Slack bot** — alerts as messages with **Acknowledge** and **Snooze 1 h** buttons, plus a slash command: `status`, `alerts`, `ack`, `pause 60`, `resume`, `check`, `help` (only obeyed in the configured channel). Setup: create a Slack app, add the `chat:write` scope, install it, invite it to your channel, and paste the bot token (`xoxb-…`) and the channel ID in Settings. For the buttons and the command, also paste the app's signing secret and set the slash command's Request URL to `https://MONITOR/api/slack/commands` and the Interactivity Request URL to `https://MONITOR/api/slack/actions`.
 - **Telegram** — alerts plus commands from the chat: `/status` `/alerts` `/ack` `/pause 60` `/resume` `/check` (only answered in the configured chat id).
 - **Webhook** — Discord, Slack/Mattermost or generic JSON.
 
@@ -156,6 +187,7 @@ Extra channels (all optional, test buttons in Settings):
 
 ## Charts, reports and sharing
 
+- **Ring gauges** for CPU load, memory, disk and uptime on servers, and a status overview on the dashboard.
 - **Metric charts** on every target's page, 24 hours or 7 days: response time, blocks behind, peers, uptime proof age, memory, disk, load, network traffic (30-minute averages).
 - **Reports** (7, 30 or 90 days): uptime per day and target, critical incidents, critical time, average recovery time and block rewards received, with CSV downloads for uptime and incidents. Maintenance doesn't count against uptime. Rewards are counted, not summed in BDX.
 - **Daily summary** (Settings → Daily summary): one message a day on every enabled channel, at the time you choose. It is skipped, not sent late, if the monitor was off for more than an hour after that time.
@@ -169,12 +201,27 @@ Try it all with simulated data: `npm install && npm run demo`, then open the lin
 
 ## Security
 
-- Single admin password (scrypt), 30-day `HttpOnly; SameSite=Strict; Secure` session cookie; login rate-limited per IP; "sign out all devices" rotates the session key.
+- Single admin password (scrypt), 30-day `HttpOnly; SameSite=Strict` session cookie (`Secure` whenever `PUBLIC_URL` is https); login rate-limited per IP; signing out ends that session on the server, and "sign out all devices" rotates the session key.
+- **Fingerprint / Face ID sign-in** (Settings → Sign-in and security): passkeys for Face ID, Touch ID, Android fingerprint or Windows Hello. The biometric never leaves the device; the monitor stores a public key. It needs the monitor on an `https://` address (or `localhost`), and the password remains as a fallback. An optional per-device lock asks for it each time the app is opened.
 - State-changing API calls require a custom header (CSRF protection); strict CSP, no inline scripts; everything rendered from node/RPC data is inserted as text.
 - Agents authenticate with per-server random tokens (only a SHA-256 hash is stored; regenerate any time). Agents only *send* data; the monitor never runs commands on your servers.
-- Secrets (Telegram bot token, ntfy token, webhook URL) are never sent back to the browser.
+- Secrets (Slack and Telegram bot tokens, the Slack signing secret, ntfy token, webhook URL) are never sent back to the browser, and RPC endpoint passwords are removed from every message, alert and log line. Slack's requests to the monitor are verified by their signature.
 - Data files are mode 0600, see **Operations** for backups.
 - Reset the password: stop the monitor, `npm run set-password -- 'new long password'`, start it.
+
+### Post-quantum
+
+What is protected against an attacker who records traffic today and gets a quantum computer later, and what is not:
+
+| | |
+|---|---|
+| **Dashboard, API, agent reports** | The bundled proxy accepts TLS 1.3 only, and Caddy 2.10 and later offer the hybrid post-quantum key exchange (X25519MLKEM768) by default. A connection uses it when the client supports it too: current Chrome, Edge, Firefox and Safari, the desktop app, and agents whose system has OpenSSL 3.5 or newer (the agent logs its TLS library at start). Older clients still connect, with classical key exchange. Check your server: `openssl s_client -connect MONITOR:443 -groups X25519MLKEM768` (OpenSSL 3.5+) should print `Negotiated TLS1.3 group: X25519MLKEM768`. |
+| **Encrypted backup** | AES-256-GCM with a scrypt-derived key. No known quantum attack breaks this kind of encryption; its strength is the strength of your passphrase. |
+| **Stored secrets, sessions, tokens** | Password hashes (scrypt), session signatures (HMAC-SHA-256) and random tokens use symmetric cryptography only, which quantum computers do not break. Secrets in `DATA_DIR` are stored in files readable only by the service user, not encrypted. |
+| **Web Push** | Not post-quantum: browsers fix its encryption to P-256. Pushes carry the alert title and text, nothing else. |
+| **Fingerprint / Face ID sign-in** | Not post-quantum: no phone or computer offers a post-quantum passkey yet. This concerns signing in, not the secrecy of recorded data. |
+| **Public RPC nodes** | The default Beldex RPC nodes are plain `http://`: chain data from them is neither encrypted nor authenticated. Use your own node over https or a private network for data you rely on. |
+| **Slack, Telegram, ntfy, webhooks** | Protected by whatever those services negotiate with the monitor's outgoing connections (Node 24 offers the hybrid key exchange). |
 
 ## Operations
 
@@ -198,6 +245,9 @@ Try it all with simulated data: `npm install && npm run demo`, then open the lin
 | `HEARTBEAT_URL` | — | dead-man's switch pinged every cycle |
 | `TZ` | system (UTC in Docker) | time zone, e.g. `Europe/Berlin`, for quiet hours, daily summary, weekly maintenance and where a day starts in reports |
 | `METRICS_TOKEN` | — | enables Prometheus metrics on `/metrics` with this bearer token |
+| `COOKIE_SECURE` | on when `PUBLIC_URL` is https | force the `Secure` flag on the session cookie |
+| `ANDROID_APP_PACKAGE` | `io.beldex.opsmonitor` | package name of your Android app build |
+| `ANDROID_CERT_SHA256` | — | SHA-256 fingerprint(s) of the key your Android app is signed with; enables `/.well-known/assetlinks.json` |
 
 Networks (RPC endpoints, uptime-proof limits, explorer per mainnet/testnet/devnet), thresholds, intervals and channels are set in the dashboard. Settings saved by v1.0 (single network) are migrated automatically.
 
@@ -205,7 +255,7 @@ Networks (RPC endpoints, uptime-proof limits, explorer per mainnet/testnet/devne
 
 ```bash
 npm install
-npm test                 # checks, alert engine, failure modes, import parser, QR encoder and a full end-to-end run
+npm test                 # checks, alert engine, failure modes, Slack, backup, passkeys, import parser, QR encoder and a full end-to-end run
 ADMIN_PASSWORD=dev-password-1 npm start   # http://localhost:8787 (localhost counts as secure for push)
 ```
 
@@ -213,7 +263,7 @@ The end-to-end test starts fake mainnet and testnet beldexd nodes, an explorer, 
 
 Desktop app: `cd desktop && npm install && npm start` (Node 22+). `BDX_SERVER=… BDX_PASSWORD=… npm run smoke` signs in headlessly, waits for a tray status update and a test notification through the desktop channel, and exits 0.
 
-Layout: `src/checks/*` (one file per target type, pure evaluation functions), `src/engine.js` (per-network scheduler, alert state machine, history, discovery), `src/notify/` (channels + Telegram commands), `src/server.js` (API, static, SSE, import/export, pairing), `src/delta.js` (incremental dashboard state), `src/metrics.js` (Prometheus), `src/records.js` (chart data, daily uptime, incidents, reports), `public/` (PWA; `importer.js` and `qr.js` are dependency-free modules), `agent/` (agent + installer), `desktop/` (Electron app), `deploy/` (installer, Caddy, systemd).
+Layout: `src/checks/*` (one file per target type, pure evaluation functions), `src/engine.js` (per-network scheduler, alert state machine, history, discovery), `src/notify/` (channels, Slack and Telegram commands), `src/server.js` (API, static, SSE, import/export, pairing, Slack endpoints, passkey routes), `src/backup.js` (encrypted backup), `src/webauthn.js` (passkey verification, no dependencies), `src/delta.js` (incremental dashboard state), `src/metrics.js` (Prometheus), `src/records.js` (chart data, daily uptime, incidents, reports), `public/` (the web app, no build step: `app.js` shell, router and app lock, `core.js` state and API, `views.js`, `manage.js`, `settings.js`, `ui.js` DOM helpers and sheets, `passkeys.js`, `charts.js`; `importer.js` and `qr.js` are dependency-free modules; the look follows `docs/design-reference.html`), `agent/` (agent + installer), `desktop/` (Electron app), `android/` (Android app), `deploy/` (installer, update and backup scripts, Caddy, systemd).
 
 ### Notes and limits
 

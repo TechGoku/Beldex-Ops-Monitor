@@ -1,0 +1,17 @@
+# Local mode (deploy/install.sh --local): no domain and no HTTPS proxy. The dashboard is published
+# on 127.0.0.1:8787 of this server only - reach it through an SSH tunnel:
+#   ssh -L 8787:127.0.0.1:8787 <user>@<server>     then open http://localhost:8787
+# Phone push notifications and app install need HTTPS and do not work in this mode.
+#
+# Used together with the main file (install.sh writes this into .env as COMPOSE_FILE):
+#   docker compose -f docker-compose.yml -f deploy/docker-compose.local.yml up -d --build
+services:
+  monitor:
+    ports:
+      - "127.0.0.1:8787:8787"
+    environment:
+      TRUST_PROXY: "0"
+
+  caddy:
+    # only started when this profile is asked for, i.e. never in local mode
+    profiles: ["https-proxy"]
