@@ -469,3 +469,21 @@ test('chat bot answers stay within what Telegram accepts, however many alerts ar
   small.engine.processResult(small.store.targets[0], { scope: 'full', problems: [{ key: 'down', severity: 'warn', message: 'slow', immediate: true }], events: [], data: {} }, 1);
   assert.equal(small.engine.chatHandlers('telegram').alerts(), '🟠 <b>a</b>: slow');
 });
+
+test('a host process can sign its own window in with a pairing code, and says when it is standalone', async () => {
+  const { app, base, headers } = await startApp({ standalone: true });
+  const { code, expiresAt } = app.pair();
+  assert.ok(expiresAt > Date.now());
+  const anon = { 'content-type': 'application/json', 'x-bdxmon': '1' };
+  const r = await fetch(`${base}/api/pair/redeem`, { method: 'POST', headers: anon, body: JSON.stringify({ code }) });
+  assert.equal(r.status, 200);
+  const cookie = r.headers.get('set-cookie').split(';')[0];
+  const state = await (await fetch(`${base}/api/state`, { headers: { cookie } })).json();
+  assert.equal(state.role, 'admin');
+  assert.equal(state.standalone, true);
+  assert.equal((await fetch(`${base}/api/pair/redeem`, { method: 'POST', headers: anon, body: JSON.stringify({ code }) })).status, 401, 'single use');
+  // The dashboard's own button uses the same codes and the same cap.
+  assert.equal((await fetch(`${base}/api/pair`, { method: 'POST', headers, body: '{}' })).status, 200);
+  const hosted = await startApp();
+  assert.equal((await (await fetch(`${hosted.base}/api/state`, { headers: hosted.headers })).json()).standalone, false);
+});

@@ -57,6 +57,8 @@ export const config = {
   // Android app (Trusted Web Activity): published as Digital Asset Links so the app opens without a browser bar.
   androidPackage: androidPackageName(process.env.ANDROID_APP_PACKAGE),
   androidCertSha256: androidFingerprints(process.env.ANDROID_CERT_SHA256),
+  // Set by the desktop app when it runs the monitor itself: reachable from that computer only.
+  standalone: bool(process.env.STANDALONE, false),
   // Disable the scheduler (used by tests that drive cycles manually).
   noScheduler: bool(process.env.NO_SCHEDULER, false),
 };

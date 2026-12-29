@@ -375,6 +375,16 @@ export function createApp(opts = {}) {
   const sseClients = new Set();
   const notifyClients = new Set(); // desktop app / dashboards that show alerts from the stream
   const pairCodes = new Map(); // one-time phone pairing codes -> expiry
+  /** A code that signs one device in: single use, ten minutes. */
+  function newPairCode() {
+    const now = Date.now();
+    for (const [c, exp] of pairCodes) if (exp < now) pairCodes.delete(c);
+    if (pairCodes.size > 20) throw new HttpError(429, 'Too many open pairing codes');
+    const code = randomToken(18);
+    const expiresAt = now + 10 * 60000;
+    pairCodes.set(code, expiresAt);
+    return { code, expiresAt };
+  }
   const deltas = { admin: new StateDelta(), viewer: new StateDelta() };
   let updateTimer = null;
   let stopping = null;
@@ -573,7 +583,7 @@ export function createApp(opts = {}) {
 
   /** Viewers get no channel details, devices or RPC addresses (those may contain credentials). */
   function stateSnapshot(role) {
-    const s = { ...fullSnapshot(), role, demo: !!cfg.demo, serverTz: Intl.DateTimeFormat().resolvedOptions().timeZone, viewerSet: !!store.auth.viewerHash };
+    const s = { ...fullSnapshot(), role, demo: !!cfg.demo, standalone: !!cfg.standalone, serverTz: Intl.DateTimeFormat().resolvedOptions().timeZone, viewerSet: !!store.auth.viewerHash };
     if (role === 'admin') return s;
     const { notify, networks, ...settings } = s.settings;
     return {
@@ -976,12 +986,7 @@ export function createApp(opts = {}) {
     }
 
     if (pathname === '/api/pair' && method === 'POST') {
-      const now = Date.now();
-      for (const [c, exp] of pairCodes) if (exp < now) pairCodes.delete(c);
-      if (pairCodes.size > 20) throw new HttpError(429, 'Too many open pairing codes');
-      const code = randomToken(18);
-      const expiresAt = now + 10 * 60000;
-      pairCodes.set(code, expiresAt);
+      const { code, expiresAt } = newPairCode();
       return send(res, 200, { code, expiresAt, url: cfg.publicUrl ? `${cfg.publicUrl}/#/pair/${code}` : null });
     }
 
@@ -1186,6 +1191,8 @@ export function createApp(opts = {}) {
 
   return {
     server, store, engine, notifier, auth, telegram, slack,
+    /** For a host process that owns this monitor (the desktop app): a pairing code to sign its own window in. */
+    pair: () => newPairCode(),
     start() {
       return new Promise((resolve, reject) => {
         server.once('error', reject);

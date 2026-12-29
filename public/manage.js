@@ -29,6 +29,11 @@ function installCommands(t, token) {
 const httpWarning = () => (plainHttp() ? el('div', { class: 'banner s-warn', style: { margin: '10px 0 0' } }, glyph('warn', { size: 18 }),
   el('div', { class: 'grow msg' }, 'This monitor is reached over plain http, so the agent token is sent unencrypted. Put the monitor behind https before adding servers.')) : null);
 
+/** The desktop app's built-in monitor listens on this computer only: agents elsewhere cannot reach it. */
+const standaloneNote = () => (S.data.standalone ? el('div', { class: 'banner s-info', style: { margin: '0 0 12px' } }, glyph('info', { size: 18 }),
+  el('div', { class: 'grow msg' }, 'This monitor runs inside the desktop app and can only be reached from this computer, so an agent on another server cannot report to it. ',
+    'To watch servers with agents, host the monitor and move your setup there with Settings → Backup and restore.')) : null);
+
 export function agentSetupPanel(t) {
   const box = el('div', { class: 'card pad' });
   const showToken = (token) => {
@@ -58,7 +63,7 @@ export function agentSetupPanel(t) {
         }),
       }, t.lastReportAt ? 'New token / reinstall' : 'Show install commands')));
   }
-  return section('Agent', box,
+  return section('Agent', standaloneNote(), box,
     foot('The installer downloads the agent from this monitor, runs it as an unprivileged systemd service and detects beldexd, storage-server and belnet units by itself. ',
       el('a', { href: '/agent/install-agent.sh', target: '_blank', rel: 'noopener' }, 'Read the installer'), ' · ', el('a', { href: '/agent/beldex-agent.py', target: '_blank', rel: 'noopener' }, 'Read the agent')));
 }

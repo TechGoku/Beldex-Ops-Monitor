@@ -258,15 +258,23 @@ test('coseToKey: ES256, RS256 and EdDSA keys verify what their private key signe
   }
 });
 
-test('coseToKey: an Ed25519 key of small order would accept a made-up signature', () => {
+test('coseToKey: an Ed25519 key of small order is refused, whatever the platform would do with it', () => {
   const neutral = hex('01' + '00'.repeat(31));
-  const key = crypto.createPublicKey({ key: { kty: 'OKP', crv: 'Ed25519', x: b64u.encode(neutral) }, format: 'jwk' });
-  // Why the check exists: R = neutral element, S = 0 is "valid" for every message.
-  assert.equal(crypto.verify(null, Buffer.from('anything'), key, Buffer.concat([neutral, Buffer.alloc(32)])), true);
+  // Why the check exists: with R = the neutral element and S = 0, some OpenSSL builds accept this "signature"
+  // for every message (Node 18 to 24.15 do), others refuse it (Node 24.24 does). The module must not depend
+  // on which one it runs on, so nothing here asserts what the platform answers.
+  let platform = 'refuses to import the key';
+  try {
+    const key = crypto.createPublicKey({ key: { kty: 'OKP', crv: 'Ed25519', x: b64u.encode(neutral) }, format: 'jwk' });
+    platform = crypto.verify(null, Buffer.from('anything'), key, Buffer.concat([neutral, Buffer.alloc(32)])) ? 'accepts the forgery' : 'rejects the forgery';
+  } catch { /* stays "refuses to import" */ }
+  assert.match(platform, /^(accepts|rejects|refuses)/);
   assert.throws(() => coseToKey(new Map([[1, 1], [3, -8], [-1, 6], [-2, neutral]])), /Invalid public key/);
-  // The same key in the store is refused at sign-in as well.
-  const stored = { publicKey: b64u.encode(key.export({ type: 'spki', format: 'der' })), alg: -8, signCount: 0 };
-  assert.throws(() => signIn(new Authenticator('EdDSA'), stored), /Invalid public key/);
+  // The same key in the store is refused at sign-in as well. (SubjectPublicKeyInfo for Ed25519 is a fixed
+  // 12-byte prefix plus the key, so this does not need the platform to import it.)
+  const spki = Buffer.concat([hex('302a300506032b6570032100'), neutral]);
+  const stored = { publicKey: b64u.encode(spki), alg: -8, signCount: 0 };
+  assert.throws(() => signIn(new Authenticator('EdDSA'), stored), /Invalid (stored )?public key/);
   // Ordinary keys pass.
   for (let i = 0; i < 20; i++) assert.equal(coseToKey(new Authenticator('EdDSA').cose()).alg, -8);
 });

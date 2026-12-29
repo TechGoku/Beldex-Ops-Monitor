@@ -515,12 +515,47 @@ function passkeyGroup() {
     foot('Sign in with a glance or a touch instead of the password. The check happens on your device and never leaves it — the monitor stores only a public key. Works on the https address only; the password stays as the fallback.')), extra];
 }
 
+/** Desktop app only: lock its window with the computer's fingerprint reader or Touch ID. The app itself does the checking. */
+function desktopLockGroup() {
+  if (!desktop) return null;
+  const box = el('div', { class: 'group' }, el('div', { class: 'row' }, el('span', { class: 'muted' }, 'Checking this computer…')));
+  const TRAY = 'You can also change this from the tray icon’s menu.';
+  const draw = (info) => {
+    const kind = info && info.kind;
+    if (!kind) {
+      put(box, el('div', { class: 'row' }, glyph('info', { size: 20 }), el('div', { class: 'grow' },
+        el('div', { class: 't' }, 'No fingerprint reader the app can use'),
+        el('div', { class: 's' }, 'On Linux, add a fingerprint in your system settings first. On a Mac, set up Touch ID. Then reopen this page.'))));
+      return;
+    }
+    const what = kind === 'touchid' ? 'Touch ID' : 'fingerprint';
+    const sw = toggle(!!info.enabled);
+    sw.addEventListener('change', async () => {
+      sw.disabled = true;
+      let next = info;
+      try { next = await desktop.lock.set(sw.checked); } catch { /* unchanged */ }
+      if (!!(next && next.enabled) !== sw.checked) toast(`The ${what} check did not succeed — nothing was changed`, 'error');
+      else toast(sw.checked ? `The window now needs your ${what} to open` : 'Window lock is off', 'ok');
+      draw(next || info);
+    });
+    put(box, rowSwitch(`Require ${what} to open this window`, sw, `You confirm with your ${what} to turn this on or off. Alerts and the tray icon keep working while the window is locked.`));
+  };
+  if (desktop.lock && typeof desktop.lock.get === 'function') desktop.lock.get().then(draw, () => draw(null));
+  else {
+    put(box, el('div', { class: 'row' }, glyph('info', { size: 20 }), el('div', { class: 'grow' },
+      el('div', { class: 't' }, 'Lock this window from the tray icon’s menu'),
+      el('div', { class: 's' }, '“Require fingerprint to open” on Linux, “Require Touch ID to open” on a Mac.'))));
+  }
+  return section('Desktop app lock', box, foot(`This locks the app’s window on this computer. It is separate from signing in to the monitor. ${TRAY}`));
+}
+
 function securityPane() {
   const cur = el('input', { type: 'password', autocomplete: 'current-password' });
   const next = el('input', { type: 'password', autocomplete: 'new-password', minlength: 10 });
   const keys = S.session.passkeysAvailable === true;
   return [
     passkeyGroup(),
+    desktopLockGroup(),
     section('Password', group(
       rowField('Current password', withReveal(cur), null, cur),
       rowField('New password', withReveal(next), 'At least 10 characters.', next),
