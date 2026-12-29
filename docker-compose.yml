@@ -25,10 +25,11 @@ services:
 
   caddy:
     # Must be Caddy 2.10 or newer: deploy/Caddyfile relies on its default hybrid post-quantum
-    # key exchange (X25519MLKEM768). "caddy:2" is the newest 2.x; pull_policy keeps an old copy
-    # that happens to be on this server from being used (check: docker compose exec caddy caddy version).
+    # key exchange (X25519MLKEM768). "caddy:2" is the newest 2.x when it is downloaded, and Docker
+    # keeps using the copy it has: deploy/install.sh and deploy/update.sh fetch the current image
+    # before every start (and carry on with the copy on this server when the registry cannot be
+    # reached). By hand: docker compose pull caddy   (check: docker compose exec caddy caddy version)
     image: caddy:2
-    pull_policy: always
     restart: unless-stopped
     logging: *logging
     depends_on:

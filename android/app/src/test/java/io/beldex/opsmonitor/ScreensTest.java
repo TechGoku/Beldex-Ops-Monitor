@@ -11,6 +11,7 @@ import android.app.KeyguardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.net.Uri;
+import android.os.Looper;
 import android.view.View;
 import android.view.WindowManager;
 import android.widget.Button;
@@ -29,8 +30,11 @@ import org.robolectric.RuntimeEnvironment;
 import org.robolectric.android.controller.ActivityController;
 import org.robolectric.annotation.Config;
 
+import java.net.InetAddress;
+import java.net.ServerSocket;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.Callable;
 
 /** The native screens, inflated with their real layouts and themes, and the routing between them. */
 @RunWith(RobolectricTestRunner.class)
@@ -65,6 +69,24 @@ public class ScreensTest {
 
     private static String text(SetupActivity activity, int id) {
         return ((TextView) activity.findViewById(id)).getText().toString();
+    }
+
+    /** Lets the check finish on its own thread and its answer arrive on the main one. */
+    private static void waitFor(Callable<Boolean> condition) throws Exception {
+        long deadline = System.currentTimeMillis() + 15_000;
+        while (true) {
+            shadowOf(Looper.getMainLooper()).idle();
+            if (condition.call()) return;
+            if (System.currentTimeMillis() > deadline) throw new AssertionError("timed out");
+            Thread.sleep(20);
+        }
+    }
+
+    /** A port on this machine where nothing listens. */
+    private static int closedPort() throws Exception {
+        try (ServerSocket socket = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
+            return socket.getLocalPort();
+        }
     }
 
     @Test public void aNewInstallationGoesToTheSetupScreen() {
@@ -137,6 +159,163 @@ public class ScreensTest {
         Uri foreign = Uri.parse("https://evil.example/#/alerts");
         LauncherActivity other = launch(foreign);
         assertEquals(Uri.parse("https://monitor.example.com/"), other.getLaunchingUrl());
+    }
+
+    /** What another app (or a link) puts in the intent is never what the browser is given. */
+    @Test public void aLinkIsRebuiltOnTheChosenAddressOrDropped() {
+        ServerStore.set(mContext, "https://monitor.example.com");
+        Uri home = Uri.parse("https://monitor.example.com/");
+
+        // Forms Android finds no browser for: starting one with them would end the app.
+        assertEquals(home, launch(Uri.parse("monitor.example.com/x")).getLaunchingUrl());
+        assertEquals(home, launch(Uri.parse("HTTPS://monitor.example.com/x")).getLaunchingUrl());
+        // Another spelling of the same address: the page is kept, the spelling is not.
+        assertEquals(Uri.parse("https://monitor.example.com/x?y=1#/z"),
+                launch(Uri.parse("https://MONITOR.example.com:443/x?y=1#/z")).getLaunchingUrl());
+        assertEquals(home, launch(Uri.parse("https://monitor.example.com")).getLaunchingUrl());
+        assertEquals(home, launch(Uri.parse("https://monitor.example.com.evil.example/")).getLaunchingUrl());
+        assertEquals(home, launch(Uri.parse("http://monitor.example.com/x")).getLaunchingUrl());
+        assertEquals(home, launch(Uri.parse("javascript://monitor.example.com/%0aalert(1)")).getLaunchingUrl());
+        // A file this app was given no permission for: dropped, and the app stays up (the library
+        // would end a debuggable build here).
+        assertEquals(home, launch(Uri.parse("content://someone.elses.files/secret.txt")).getLaunchingUrl());
+
+        // "ß" is "ss" to Android's conversion but not to a browser, which would open another site.
+        ServerStore.set(mContext, "https://ops.strasse.de");
+        assertEquals(Uri.parse("https://ops.strasse.de/"),
+                launch(Uri.parse("https://ops.stra\u00dfe.de/x")).getLaunchingUrl());
+
+        // "010" is ten here and eight (octal) to a browser.
+        ServerStore.set(mContext, "http://192.168.10.20:8787");
+        assertEquals(Uri.parse("http://192.168.10.20:8787/x"),
+                launch(Uri.parse("http://192.168.010.20:8787/x")).getLaunchingUrl());
+    }
+
+    @Test public void aFailedCheckCanBeOverruledForThatAddressOnly() throws Exception {
+        SetupActivity setup = openSetup();
+        EditText address = setup.findViewById(R.id.setup_address);
+        Button connect = setup.findViewById(R.id.setup_connect);
+        Button anyway = setup.findViewById(R.id.setup_use_anyway);
+        View hint = setup.findViewById(R.id.setup_use_anyway_hint);
+        assertEquals(View.GONE, anyway.getVisibility());
+        assertEquals(View.GONE, hint.getVisibility());
+
+        // An address that is not one gets no such offer.
+        address.setText("not an address");
+        connect.performClick();
+        assertEquals(View.GONE, anyway.getVisibility());
+
+        String origin = "http://127.0.0.1:" + closedPort();
+        address.setText(origin);
+        connect.performClick(); // warned: not encrypted
+        assertEquals(View.GONE, anyway.getVisibility());
+        connect.performClick(); // checked: nothing answers there
+        waitFor(() -> anyway.getVisibility() == View.VISIBLE);
+        assertEquals(View.VISIBLE, hint.getVisibility());
+        assertEquals(mContext.getString(R.string.error_no_answer, origin), text(setup, R.id.setup_status));
+        assertTrue(connect.isEnabled());
+        assertNull(ServerStore.get(mContext));
+
+        // Editing the address withdraws the offer: it was made for the address that was checked.
+        address.setText(origin + "1");
+        assertEquals(View.GONE, anyway.getVisibility());
+        assertEquals(View.GONE, hint.getVisibility());
+        anyway.performClick();
+        assertNull(ServerStore.get(mContext));
+
+        address.setText(origin);
+        connect.performClick();
+        connect.performClick();
+        waitFor(() -> anyway.getVisibility() == View.VISIBLE);
+        anyway.performClick();
+        assertEquals(origin, ServerStore.get(mContext));
+        Intent next = shadowOf(setup).getNextStartedActivity();
+        assertEquals(LauncherActivity.class.getName(), next.getComponent().getClassName());
+        assertEquals(Uri.parse(origin + "/"), next.getData());
+        assertTrue(setup.isFinishing());
+    }
+
+    /** The messages after a failed check say what to do next. Built without a network, from the outcomes. */
+    @Test public void failedChecksSayWhatToTryNext() throws Exception {
+        SetupActivity setup = openSetup();
+
+        // "192.168.1.20:8787" without a scheme is tried with https; such a monitor often has none.
+        ServerAddress bare = ServerAddress.parse("192.168.1.20:8787");
+        String hint = " " + mContext.getString(R.string.hint_try_http, "http://192.168.1.20:8787");
+        assertEquals(mContext.getString(R.string.error_not_https, "https://192.168.1.20:8787") + hint,
+                setup.messageFor(bare, new ServerCheck.Result(ServerCheck.Outcome.NOT_HTTPS, null)));
+        assertEquals(mContext.getString(R.string.error_no_answer, "https://192.168.1.20:8787") + hint,
+                setup.messageFor(bare, new ServerCheck.Result(ServerCheck.Outcome.NO_ANSWER, null)));
+        // This test runs as Android 8: no TLS 1.3 of its own, and the message says so.
+        assertEquals(mContext.getString(R.string.error_tls, "192.168.1.20", "TLS version not supported")
+                        + " " + mContext.getString(R.string.error_tls_old_android) + hint,
+                setup.messageFor(bare, new ServerCheck.Result(ServerCheck.Outcome.TLS, "TLS version not supported")));
+
+        // https typed on purpose: only an unencrypted answer makes http the thing to try.
+        ServerAddress typed = ServerAddress.parse("https://192.168.1.20:8787");
+        assertEquals(mContext.getString(R.string.error_not_https, "https://192.168.1.20:8787") + hint,
+                setup.messageFor(typed, new ServerCheck.Result(ServerCheck.Outcome.NOT_HTTPS, null)));
+        assertEquals(mContext.getString(R.string.error_no_answer, "https://192.168.1.20:8787"),
+                setup.messageFor(typed, new ServerCheck.Result(ServerCheck.Outcome.NO_ANSWER, null)));
+
+        // A public address may not use http at all, and a refused certificate is not a missing https.
+        ServerAddress out = ServerAddress.parse("monitor.example.com");
+        assertEquals(mContext.getString(R.string.error_not_https, "https://monitor.example.com"),
+                setup.messageFor(out, new ServerCheck.Result(ServerCheck.Outcome.NOT_HTTPS, null)));
+        assertEquals(mContext.getString(R.string.error_certificate, "monitor.example.com"),
+                setup.messageFor(out, new ServerCheck.Result(ServerCheck.Outcome.CERTIFICATE, null)));
+        assertEquals(mContext.getString(R.string.error_certificate, "192.168.1.20"),
+                setup.messageFor(bare, new ServerCheck.Result(ServerCheck.Outcome.CERTIFICATE, null)));
+
+        // A name browsers read differently is not guessed at.
+        EditText address = setup.findViewById(R.id.setup_address);
+        address.setText("stra\u00dfe.example");
+        ((Button) setup.findViewById(R.id.setup_connect)).performClick();
+        assertEquals(mContext.getString(R.string.error_ambiguous_name), text(setup, R.id.setup_status));
+        assertEquals(View.GONE, setup.findViewById(R.id.setup_use_anyway).getVisibility());
+    }
+
+    @Test public void settingsLeftOpenAreLockedAgain() {
+        ServerStore.set(mContext, "https://monitor.example.com");
+        shadowOf((KeyguardManager) mContext.getSystemService(Context.KEYGUARD_SERVICE)).setIsDeviceSecure(true);
+        AppLock.markUnlocked();
+
+        ActivityController<SetupActivity> controller = Robolectric.buildActivity(SetupActivity.class);
+        mStarted.add(controller);
+        SetupActivity settings = controller.setup().get();
+        assertNull(shadowOf(settings).getNextStartedActivity());
+
+        // Away for a moment: nothing is asked.
+        controller.pause().stop();
+        controller.restart().resume();
+        assertNull(shadowOf(settings).getNextStartedActivity());
+        assertFalse(settings.isFinishing());
+
+        // Away for long (here: as after the app was restarted): the lock comes first.
+        controller.pause().stop();
+        AppLock.lockForTesting();
+        controller.restart();
+        Intent gate = shadowOf(settings).getNextStartedActivity();
+        assertEquals(LockActivity.class.getName(), gate.getComponent().getClassName());
+        assertEquals(LockActivity.THEN_SETTINGS, gate.getStringExtra(LockActivity.EXTRA_THEN));
+        assertTrue(settings.isFinishing());
+    }
+
+    @Test public void backOnTheLockScreenClosesIt() {
+        ServerStore.set(mContext, "https://monitor.example.com");
+        shadowOf((KeyguardManager) mContext.getSystemService(Context.KEYGUARD_SERVICE)).setIsDeviceSecure(true);
+        AppLock.lockForTesting();
+        ActivityController<LockActivity> controller =
+                Robolectric.buildActivity(LockActivity.class, LockActivity.intent(mContext, null, null));
+        mStarted.add(controller);
+        LockActivity lock = controller.setup().get();
+        assertFalse(lock.isFinishing());
+        lock.getOnBackPressedDispatcher().onBackPressed();
+        // Alone in its task: closed, and the monitor was not opened.
+        assertTrue(lock.isFinishing());
+        Intent started = shadowOf(lock).getNextStartedActivity();
+        assertTrue(started == null || !LauncherActivity.class.getName().equals(
+                started.getComponent() == null ? null : started.getComponent().getClassName()));
     }
 
     @Test public void appSettingsShowTheCurrentServer() {

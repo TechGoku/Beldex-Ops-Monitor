@@ -47,11 +47,19 @@ export const DEFAULT_NETWORKS = {
   },
 };
 
+/**
+ * Seconds between check cycles on a new install, and wherever a saved value cannot be used.
+ * Five minutes: a cycle asks public RPC nodes and connects to every monitored machine, and
+ * with many targets doing that every minute looks like an attack to whoever is on the other
+ * side. (Agent reports are evaluated when they arrive, whatever this is.)
+ */
+export const DEFAULT_CHECK_SEC = 300;
+
 export const DEFAULT_SETTINGS = {
   blockTimeSec: 30,
   networks: DEFAULT_NETWORKS,
   intervals: {
-    checkSec: 60,
+    checkSec: DEFAULT_CHECK_SEC,
     networkSnapshotSec: 600,
   },
   thresholds: {
@@ -74,6 +82,7 @@ export const DEFAULT_SETTINGS = {
     certWarnDays: 14,
     certCritDays: 3,
     servicePingStaleMin: 10, // admin RPC: last storage-server / belnet ping to beldexd
+    portProbeMin: 5, // a master node's storage and quorumnet ports are tested at most once in this many minutes
   },
   notify: {
     minSeverity: 'warn', // info | warn | crit
@@ -221,13 +230,27 @@ export class Store {
     this.scrubCredentials();
   }
 
-  /** Up to v1.2 an RPC error could carry the endpoint's user:password into saved messages. */
+  /**
+   * Up to v1.2 an endpoint's user:password could be saved along with it: in messages (RPC
+   * errors named the endpoint), in the network summary (the endpoint it came from), in what
+   * an agent reported (its local RPC address, a check named by its URL) and in the incident
+   * list built from alerts. Viewers get most of that, so it is cleaned when the data is loaded.
+   */
   scrubCredentials() {
-    for (const m of [...this.events, ...Object.values(this.alerts)]) if (typeof m.message === 'string') m.message = redactUrl(m.message);
+    const clean = (v, depth = 0) => {
+      if (typeof v === 'string') return redactUrl(v);
+      if (!v || typeof v !== 'object' || depth > 8) return v;
+      for (const k of Object.keys(v)) v[k] = clean(v[k], depth + 1);
+      return v;
+    };
+    for (const m of [...this.events, ...Object.values(this.alerts), ...this.incidents]) if (typeof m?.message === 'string') m.message = redactUrl(m.message);
     for (const r of Object.values(this.runtime.results || {})) {
       if (typeof r?.error === 'string') r.error = redactUrl(r.error);
       for (const p of Array.isArray(r?.problems) ? r.problems : []) if (typeof p?.message === 'string') p.message = redactUrl(p.message);
+      if (r) clean(r.data);
     }
+    for (const s of Object.values(this.runtime.networkSummaries || {})) if (typeof s?.endpoint === 'string') s.endpoint = redactUrl(s.endpoint);
+    for (const r of Object.values(this.runtime.reports || {})) if (r) clean(r.body);
   }
 
   /** Drop state of targets that no longer exist (an alert without a target could never clear). */

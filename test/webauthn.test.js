@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import {
   b64u, decodeCbor, coseToKey, registrationOptions, verifyRegistration,
-  authenticationOptions, verifyAuthentication, ChallengeStore,
+  authenticationOptions, verifyAuthentication, ChallengeStore, SignedChallenges,
 } from '../src/webauthn.js';
 
 const RP = 'monitor.example.com';
@@ -749,4 +749,60 @@ test('ChallengeStore: bounded, oldest evicted first', () => {
   const dflt = new ChallengeStore();
   for (let i = 0; i < 250; i++) dflt.issue(i);
   assert.equal(dflt.items.size, 200);
+});
+
+test('SignedChallenges: nothing is kept until a token comes back, and each works once', () => {
+  let now = 1_000_000;
+  const store = new SignedChallenges({ ttlMs: 500, now: () => now });
+  const fresh = () => authenticationOptions({ rpId: RP }).challenge;
+  const challenge = fresh();
+  const token = store.issue(challenge);
+  for (let i = 0; i < 1000; i++) store.issue(fresh());
+  assert.equal(store.used.size, 0, 'issuing remembers nothing, so it cannot crowd anything out');
+  assert.match(token, /^\d+\.[A-Za-z0-9_-]{43}\.[A-Za-z0-9_-]{43}$/);
+
+  assert.deepEqual(store.take(token), { challenge });
+  assert.deepEqual(store.take(token), { reason: 'used' });
+  assert.equal(store.used.size, 1);
+
+  // Anything that is not exactly what was issued.
+  const [exp, c, mac] = store.issue(fresh()).split('.');
+  const flip = (t) => (t[0] === 'A' ? 'B' : 'A') + t.slice(1);
+  for (const bad of [`${exp}.${c}.${flip(mac)}`, `${exp}.${flip(c)}.${mac}`, `${Number(exp) + 1}.${c}.${mac}`, `${exp}.${c}`, `${exp}.${c}.${mac}.x`, `.${c}.${mac}`, `${exp}..${mac}`,
+    `x${exp}.${c}.${mac}`, 'x'.repeat(600), '', 'a.b.c', null, undefined, 5, {}, [`${exp}.${c}.${mac}`]]) {
+    assert.deepEqual(store.take(bad), { reason: 'unknown' }, String(bad));
+  }
+  assert.deepEqual(store.take(`${exp}.${c}.${mac}`), { challenge: c }, 'none of those spent the real one');
+  // Another server (another key) does not accept it, nor the other way round.
+  const other = new SignedChallenges({ now: () => now });
+  assert.deepEqual(other.take(store.issue(fresh())), { reason: 'unknown' });
+  assert.deepEqual(store.take(other.issue(fresh())), { reason: 'unknown' });
+
+  // Expiry, and what is remembered goes with it.
+  const late = store.issue(fresh());
+  now += 499;
+  const last = fresh();
+  const inTime = store.issue(last);
+  now += 1;
+  assert.deepEqual(store.take(late), { reason: 'expired' });
+  assert.deepEqual(store.take(inTime), { challenge: last });
+  assert.equal(store.used.size, 1, 'the two used before have expired and are forgotten');
+  assert.equal(new SignedChallenges().ttlMs, 300000);
+});
+
+test('SignedChallenges: the list of used tokens is bounded without ever letting a used token work again', () => {
+  let now = 5_000_000;
+  const store = new SignedChallenges({ ttlMs: 1000, maxUsed: 3, now: () => now });
+  const tokens = Array.from({ length: 5 }, (_, i) => store.issue(`challenge-number-${i}-padding-padding`));
+  for (const t of tokens.slice(0, 3)) assert.ok(store.take(t).challenge);
+  // Full: a fourth is turned away (and stays unspent) rather than an earlier one being forgotten.
+  assert.deepEqual(store.take(tokens[3]), { reason: 'busy' });
+  for (const t of tokens.slice(0, 3)) assert.deepEqual(store.take(t), { reason: 'used' });
+  now += 600;
+  const later = store.issue('a-later-challenge-with-enough-length');
+  now += 401; // the first three have run out, and so has the fourth
+  assert.deepEqual(store.take(tokens[3]), { reason: 'expired' });
+  assert.deepEqual(store.take(later), { challenge: 'a-later-challenge-with-enough-length' });
+  assert.equal(store.used.size, 1);
+  assert.equal(new SignedChallenges({ maxUsed: 0 }).maxUsed, 1, 'never less than one');
 });

@@ -144,7 +144,10 @@ b, strong { font-weight: 600; }
 .brand { display: none; align-items: center; gap: 8px; font-weight: 700; letter-spacing: -.01em; color: var(--text); white-space: nowrap; }
 .brand:hover { text-decoration: none; }
 .brand .ico { color: var(--accent); }
-.back { display: inline-flex; align-items: center; gap: 2px; min-height: 44px; padding: 0 8px 0 0; font-size: 16px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; justify-self: start; max-width: 100%; }
+.back { display: inline-flex; align-items: center; gap: 2px; min-height: 44px; padding: 0 8px 0 0; font-size: 16px; font-weight: 500; white-space: nowrap; overflow: hidden; justify-self: start; max-width: 100%; }
+/* The first column never gets narrower than this link, so "Dashboard" is not cut by a long
+   title. The label is a target's name on its Edit page: capped, or it would widen the page. */
+.back > span { display: block; min-width: 0; max-width: 50vw; overflow: hidden; text-overflow: ellipsis; }
 .back:hover { text-decoration: none; }
 .bar-title { font-weight: 600; font-size: 16px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 52vw; opacity: 0; transform: translateY(4px); transition: opacity .2s, transform .2s var(--ease); }
 .topbar.scrolled .bar-title { opacity: 1; transform: none; }
@@ -221,6 +224,8 @@ main:focus { outline: none; }
 /* ------------------------------------------------------------------ status */
 .pill { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; font-weight: 600; line-height: 16px; padding: 3px 9px 3px 6px; border-radius: 999px; white-space: nowrap; flex: none; max-width: 100%; }
 .pill > span { overflow: hidden; text-overflow: ellipsis; }
+/* Next to a name in a row, a long state (an error text from an agent) is cut instead of taking the row. */
+.row > .pill { max-width: 55%; }
 .pill.large { font-size: 13px; padding: 5px 12px 5px 8px; gap: 6px; }
 .s-ok { color: var(--ok); } .s-info { color: var(--info); } .s-warn { color: var(--warn); } .s-crit { color: var(--crit); } .s-unknown, .s-paused { color: var(--unknown); }
 .pill.s-ok, .orb.s-ok { background: var(--ok-bg); } .pill.s-info, .orb.s-info { background: var(--info-bg); }
@@ -255,7 +260,7 @@ svg.sg.s-warn .sg-mark { stroke: #1d1d1f; }
 .ring-center small { color: var(--text-2); font-weight: 500; margin-top: 2px; }
 .gauge { display: grid; justify-items: center; align-content: start; text-align: center; gap: 2px; min-width: 0; }
 .gauge .ring { margin-bottom: 8px; }
-.gauge .g-title { font-weight: 600; font-size: 14px; }
+.gauge .g-title { font-weight: 600; font-size: 14px; min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
 .gauge .g-detail { color: var(--text-2); font-size: 12.5px; overflow-wrap: anywhere; }
 .gauge > .pill { margin-top: 4px; }
 .gauge.h { align-content: center; }
@@ -575,6 +580,7 @@ table.list .n { text-align: right; font-variant-numeric: tabular-nums; white-spa
 .meter.crit > span { background: var(--crit-solid); }
 .meter-row { padding: 12px 14px; }
 .meter-row .inline { justify-content: space-between; }
+.meter-row b { min-width: 0; overflow-wrap: anywhere; }
 pre.cmd { background: var(--surface-2); border-radius: var(--r-ctl); padding: 12px; white-space: pre-wrap; word-break: break-all; font: 12.5px/1.55 var(--mono); margin: 0; }
 .notes { white-space: pre-wrap; }
 

@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<resources>
+<resources xmlns:tools="http://schemas.android.com/tools">
     <string name="app_title">Beldex Ops Monitor</string>
 
     <string name="setup_subtitle">Connect this app to your monitor.</string>
@@ -9,6 +9,8 @@
     <string name="setup_connect_unencrypted">Connect without encryption</string>
     <string name="setup_checking">Checking %1$s…</string>
     <string name="setup_keep_current">Keep using %1$s</string>
+    <string name="setup_use_anyway">Use this address anyway</string>
+    <string name="setup_use_anyway_hint">Only if you are sure the address is right: the app could not confirm that your monitor answers there, and it will open whatever does.</string>
     <string name="setup_help">The address you open the dashboard at in a browser. The app shows it with your browser (Chrome), so you stay signed in and push notifications keep working.</string>
     <string name="setup_version">Version %1$s</string>
     <string name="settings_subtitle">App settings</string>
@@ -16,7 +18,7 @@
     <string name="shortcut_change_server_long">Change server or app lock</string>
 
     <string name="lock_switch">Unlock with fingerprint or face</string>
-    <string name="lock_switch_hint">Asks for your fingerprint, face or screen lock when the app is opened. Android does the checking; the app stores nothing about you.</string>
+    <string name="lock_switch_hint">Your fingerprint, face or screen lock is asked for when the app starts fresh: after it was closed, swiped away or the phone restarted. Coming back to a dashboard that is still open does not ask. For that, turn on “Require fingerprint / Face ID when opening the app” in the dashboard under Settings → Sign-in and security. Android does the checking; the app stores nothing about you.</string>
     <string name="lock_switch_unavailable">Set a screen lock or fingerprint in Android\'s settings to use this.</string>
     <string name="lock_title">Locked</string>
     <string name="lock_unlock">Unlock</string>
@@ -28,9 +30,15 @@
     <string name="error_empty">Enter the address of your monitor.</string>
     <string name="error_not_an_address">That does not look like an address. Example: https://monitor.example.com</string>
     <string name="error_https_required">Use an address that starts with https://. Plain http is accepted only for test addresses on this device or your own network.</string>
+    <!-- The two hyphens are part of the prefix every such name starts with, not a dash to be typeset. -->
+    <string name="error_ambiguous_name" tools:ignore="TypographyDashes">Names with ß, ς or an invisible joining character are read differently by browsers than by this app. Enter the address in its “xn--” form instead.</string>
     <string name="error_unknown_host">Could not find %1$s. Check the spelling and your internet connection.</string>
     <string name="error_no_answer">%1$s did not answer. Check the address and that this phone can reach it (VPN, Wi-Fi).</string>
-    <string name="error_certificate">The secure connection to %1$s failed: Android does not trust its certificate.</string>
+    <string name="error_certificate">The secure connection to %1$s failed: Android does not accept its certificate. It may have expired, be made out for another name, be self-signed, or come from a certificate authority that only you installed on this phone. If your browser opens the dashboard without a warning, you can use the address anyway.</string>
+    <string name="error_not_https">%1$s answered without encryption: there is no https at that address.</string>
+    <string name="error_tls">The secure connection to %1$s could not be set up (%2$s).</string>
+    <string name="error_tls_old_android">This version of Android cannot use TLS 1.3, the newest encryption, for this check, although the browser can. If the dashboard opens in your browser, use the address anyway.</string>
+    <string name="hint_try_http">If your monitor has no https, enter %1$s instead.</string>
     <string name="error_redirect">That address forwards to %1$s. Enter that address instead.</string>
     <string name="error_redirect_unknown">That address forwards somewhere else. Enter the final address of the dashboard.</string>
     <string name="error_not_a_monitor">%1$s answered, but not like a Beldex Ops Monitor (%2$s). Enter the address of the dashboard itself.</string>

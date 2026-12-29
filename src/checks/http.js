@@ -4,12 +4,17 @@ const MAX_REDIRECTS = 5;
 
 // The live explorer renders `Height: <span class="topbar-price">5998462</span>`;
 // the repo template renders `<span class="bel-number">{{info.height}}</span>`.
+// A tag is read for at most 300 characters: the page comes from someone else's server, and
+// a pattern that looks for the end of a tag across the whole page takes hours on a page
+// made of unfinished ones (the check runs on the same thread as everything else).
 const HEIGHT_PATTERNS = [
-  /Height:\s*<span[^>]*>\s*([\d,]{4,})\s*</i,
-  /<label>\s*Height\s*<\/label>[\s\S]{0,80}?bel-number[^>]*>\s*([\d,]{4,})/i,
+  /Height:\s*<span[^>]{0,300}>\s*([\d,]{4,})\s*</i,
+  /<label>\s*Height\s*<\/label>[\s\S]{0,80}?bel-number[^>]{0,300}>\s*([\d,]{4,})/i,
   /"height"\s*:\s*(\d{4,})/,
-  /\bheight\b[^0-9<]{0,30}(?:<[^>]+>\s*){0,3}([\d,]{5,})/i,
+  /\bheight\b[^0-9<]{0,30}(?:<[^>]{1,300}>\s*){0,3}([\d,]{5,})/i,
 ];
+/** Explorers show the height at the top of the page; nothing after this much of it is looked at. */
+export const HEIGHT_SCAN_CHARS = 512 * 1024;
 
 export function extractHeight(html, customRegex) {
   const patterns = [];
@@ -17,6 +22,7 @@ export function extractHeight(html, customRegex) {
     try { patterns.push(new RegExp(customRegex, 'i')); } catch { /* ignored: invalid custom regex */ }
   }
   patterns.push(...HEIGHT_PATTERNS);
+  html = String(html ?? '').slice(0, HEIGHT_SCAN_CHARS);
   for (const re of patterns) {
     const m = re.exec(html);
     if (m && m[1]) {
@@ -39,7 +45,8 @@ function certProblems(cert, th, now) {
 /**
  * Generic HTTP(S) check; explorers additionally compare their displayed height.
  * Redirects are followed (status, content, height and certificate are those of the page
- * they lead to) unless a 3xx is exactly what the admin expects.
+ * they lead to) unless a 3xx is exactly what the admin expects. A redirect that leads a
+ * target on the internet to a private address is a problem of its own, not followed.
  */
 export async function checkHttp(target, ctx) {
   const th = ctx.th;
@@ -48,7 +55,11 @@ export async function checkHttp(target, ctx) {
   const follow = !(expected >= 300 && expected < 400);
   let res;
   try {
-    res = await httpRequest(target.url, { timeoutMs: 15000, insecure: !!target.insecure, maxRedirects: follow ? MAX_REDIRECTS : 0 });
+    // ctx.lookup / ctx.isPrivate: tests only (DNS, and which addresses count as private).
+    res = await httpRequest(target.url, {
+      timeoutMs: 15000, insecure: !!target.insecure, maxRedirects: follow ? MAX_REDIRECTS : 0,
+      ...(ctx.lookup ? { lookup: ctx.lookup } : {}), ...(ctx.isPrivate ? { isPrivate: ctx.isPrivate } : {}),
+    });
   } catch (e) {
     if (e.redirect) {
       return {
@@ -56,7 +67,7 @@ export async function checkHttp(target, ctx) {
         problems: [{ key: 'redirect', severity: 'crit', message: e.message }],
         events: [],
         data: { error: e.message },
-        summary: /loop/i.test(e.message) ? 'Redirect loop' : 'Bad redirect',
+        summary: /loop/i.test(e.message) ? 'Redirect loop' : /private address/i.test(e.message) ? 'Redirect to a private address' : 'Bad redirect',
       };
     }
     return {

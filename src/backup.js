@@ -18,7 +18,10 @@ const APP = 'beldex-ops-monitor';
 const KDF = { name: 'scrypt', N: 65536, r: 8, p: 1 };
 const CIPHER = 'aes-256-gcm';
 const TAG_BYTES = 16;
-const MAX_KDF_BYTES = 256 * 1024 * 1024; // parameters come from the file: bound what it can make us allocate
+// Parameters come from the file: bound what it can make us allocate, and how long it can
+// keep one of the few worker threads busy (the work is N * r * p; ours is 2^19, about 0.2 s).
+const MAX_KDF_BYTES = 256 * 1024 * 1024;
+const MAX_KDF_WORK = 2 ** 22;
 
 export class BackupError extends Error {}
 const damaged = () => new BackupError('Wrong passphrase or damaged backup file');
@@ -77,7 +80,7 @@ export async function decryptBackup(envelope, passphrase) {
   const int = (v, min, max) => Number.isInteger(v) && v >= min && v <= max;
   const shapeOk = kdf?.name === 'scrypt' && cipher?.name === CIPHER
     && int(kdf.N, 2 ** 14, 2 ** 24) && (kdf.N & (kdf.N - 1)) === 0 && int(kdf.r, 1, 32) && int(kdf.p, 1, 16)
-    && 128 * kdf.N * kdf.r <= MAX_KDF_BYTES
+    && 128 * kdf.N * kdf.r <= MAX_KDF_BYTES && kdf.N * kdf.r * kdf.p <= MAX_KDF_WORK
     && salt.length >= 16 && salt.length <= 64 && nonce.length === 12 && body.length > TAG_BYTES;
   if (!shapeOk || typeof passphrase !== 'string') throw damaged();
   let key;

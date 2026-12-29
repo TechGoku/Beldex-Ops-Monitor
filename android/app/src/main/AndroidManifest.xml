@@ -93,6 +93,17 @@
         <activity android:name="com.google.androidbrowserhelper.trusted.FocusActivity" />
         <activity android:name="com.google.androidbrowserhelper.trusted.NotificationPermissionRequestActivity" />
 
+        <!-- Parts of the library this app has no use for (it declares no static shortcuts). The
+             trampoline is exported and opens the link it is given directly, past the lock screen
+             and the chosen address; today it refuses every link only because this manifest names
+             no DEFAULT_URL. Removed, so that it cannot start doing so. -->
+        <activity
+            android:name="com.google.androidbrowserhelper.trusted.ShortcutTrampolineActivity"
+            tools:node="remove" />
+        <activity
+            android:name="com.google.androidbrowserhelper.trusted.ColdShortcutActivity"
+            tools:node="remove" />
+
         <!-- The library adds a "Site Settings" shortcut that starts ManageDataLauncherActivity by
              that exact name; the alias routes it to our subclass, which knows the chosen address. -->
         <activity

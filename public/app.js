@@ -1,18 +1,25 @@
 /* Beldex Ops Monitor — dashboard shell (no build step, no framework): routing, top bar and
    tab bar, sign-in, app lock and start-up. Views live in views.js, manage.js, settings.js. */
-import { el, $, put, morph, morphChildren, icon, orb, toast, announce, initTips, act, num, txt, when } from './ui.js';
+import { el, $, put, morph, morphChildren, icon, orb, toast, announce, initTips, act, num, txt, when, own, dismissSheets } from './ui.js';
 import {
-  S, api, refresh, setRenderer, route, connectStream, closeStream, isAdmin, desktop, pause, overallSummary,
+  S, api, refresh, setRenderer, route, connectStream, closeStream, isAdmin, desktop, pause, overallSummary, relockIfAway,
   loadSession, signedIn, checkPush, installButton, signOut, emptyState, pageHead, withReveal, idOf, NET_LABEL, targetHref,
 } from './core.js';
-import { dashboardView, alertsView, eventsView, reportsView, detailView, panels } from './views.js';
+import { dashboardView, alertsView, eventsView, reportsView, detailView, panels, prunePanels } from './views.js';
 import { addView, editView, importView, ADD_TITLE } from './manage.js';
 import { settingsView, viewerSettingsView, welcomeView, setupView, settingsTitle } from './settings.js';
 import * as pk from './passkeys.js';
 
 const FORM_ROUTES = new Set(['settings', 'add', 'edit', 'import', 'setup', 'welcome']);
 const ADMIN_ROUTES = new Set(['add', 'edit', 'import', 'setup']);
+const APP_TITLE = 'Beldex Ops Monitor'; // as in index.html: what the tab is called while nothing is shown
 let lastRouteKey = null;
+
+/** A route that is not for this session: go to `hash` without leaving the old one in the history. */
+function redirect(hash) {
+  location.replace(hash);
+  return el('div', { class: 'page' });
+}
 
 // ------------------------------------------------------------------ shell
 
@@ -31,8 +38,9 @@ function viewFor(r) {
     case 'edit': return editView(r.arg);
     case 'import': return importView();
     case 'setup': return setupView();
-    case 'welcome': return welcomeView();
-    case 'pair': location.hash = '#/welcome'; return el('div', { class: 'page' });
+    // Setting up a device (push, passkey) is for the admin: a read-only session gets the dashboard.
+    case 'welcome': return isAdmin() ? welcomeView() : redirect('#/');
+    case 'pair': return redirect(isAdmin() ? '#/welcome' : '#/');
     default: return dashboardView();
   }
 }
@@ -62,7 +70,7 @@ function pageMeta(r) {
     case 'events': return { title: 'Events' };
     case 'reports': return { title: 'Reports' };
     case 'settings': return isAdmin() && settingsTitle(r.arg) ? { title: settingsTitle(r.arg), back: { href: '#/settings', label: 'Settings' } } : { title: 'Settings' };
-    case 'add': return ADD_TITLE[r.arg] ? { title: ADD_TITLE[r.arg], back: { href: '#/add', label: 'Add' } } : { title: 'Add to monitor', back: home };
+    case 'add': return own(ADD_TITLE, r.arg) ? { title: own(ADD_TITLE, r.arg), back: { href: '#/add', label: 'Add' } } : { title: 'Add to monitor', back: home };
     case 'edit': return { title: 'Edit', back: t ? { href: targetHref(t.id), label: txt(t.name, 'Back') } : home };
     case 'import': return { title: 'Import', back: home };
     case 'setup': return { title: 'Setup guide', back: home };
@@ -136,6 +144,12 @@ function announceState() {
  */
 function renderApp(navigated = false) {
   const app = $('#app');
+  if (S.locked || !S.authed) {
+    // Nothing of the monitor stays on screen: sheets live outside #app (an open one would lie
+    // on top of the lock, still usable), and the tab's title names the page that was open.
+    dismissSheets();
+    if (document.title !== APP_TITLE) document.title = APP_TITLE;
+  }
   if (S.locked) {
     if (!desktop) closeStream();
     if (!$('.lock')) put(app, lockView());
@@ -145,6 +159,7 @@ function renderApp(navigated = false) {
   if (!S.authed) {
     closeStream();
     panels.clear();
+    S.selecting = false; S.selected.clear();
     lastRouteKey = null;
     // A sign-in form somebody is typing in stays as it is.
     if (!S.loadError && !S.pairError && $('.login')) return;
@@ -178,6 +193,7 @@ function renderApp(navigated = false) {
       const live = panels.get(p.dataset.panel)?.node;
       if (live && live !== p) p.replaceWith(live);
     }
+    prunePanels();
     if (typing) { const q = $('#search'); if (q) { q.focus({ preventScroll: true }); try { q.setSelectionRange(...typing); } catch { /* search inputs in some browsers */ } } }
     if (fresh) window.scrollTo(0, 0); else if (rebuild) window.scrollTo(0, y);
     measureTitle();
@@ -188,6 +204,8 @@ function renderApp(navigated = false) {
 setRenderer(renderApp);
 
 window.addEventListener('hashchange', () => {
+  // A pairing link opened in a tab that shows the sign-in page: redeem it, as a fresh load does.
+  if (!S.authed && !S.locked && route().name === 'pair' && route().arg) { boot(); return; }
   renderApp(true);
   // Keyboard and screen-reader users continue from the new page, not from the old link.
   if (S.authed && !S.locked && document.activeElement && document.activeElement !== document.body) $('main')?.focus({ preventScroll: true });
@@ -263,7 +281,14 @@ function offlineView() {
 // ------------------------------------------------------------------ app lock
 
 let hiddenAt = 0;
-document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') hiddenAt = Date.now(); });
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden' && !hiddenAt) hiddenAt = Date.now(); });
+if (desktop) {
+  // The desktop app keeps its page "visible" while the window sits in the tray (it must go on
+  // receiving alerts), so no visibilitychange comes: there the absence is timed from the
+  // window losing and regaining focus.
+  window.addEventListener('blur', () => { if (!hiddenAt) hiddenAt = Date.now(); });
+  window.addEventListener('focus', () => { relockIfAway(); });
+}
 /** Asked by core when the app comes back to the foreground, before anything is fetched. */
 S.lockCheck = () => {
   const away = hiddenAt && Date.now() - hiddenAt > pk.RELOCK_MS;
@@ -300,7 +325,8 @@ function lockView() {
     el('div', { class: 'card', style: { padding: '20px', marginTop: '26px' } }, unlock, err),
     el('p', { class: 'auth-foot' }, el('button', {
       type: 'button', class: 'btn plain small',
-      onclick: act(async () => { pk.setAppLock(false); S.locked = false; await signOut(); }),
+      // Covered until the session is gone: unlocking first would show the dashboard while signing out is under way.
+      onclick: act(async () => { pk.setAppLock(false); await signOut(); S.locked = false; renderApp(); }),
     }, 'Sign out and turn the lock off'))));
 }
 

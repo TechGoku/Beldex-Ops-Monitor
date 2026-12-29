@@ -1,4 +1,4 @@
-import { atomicToBdx, cmpVersion, fmtDuration, verStr, errMsg, redactUrl } from '../util.js';
+import { atomicToBdx, cmpVersion, fmtDuration, verStr, errMsg, redactUrl, mapLimit } from '../util.js';
 import { tcpProbe } from './tcp.js';
 
 export const PUBKEY_RE = /^[0-9a-f]{64}$/;
@@ -312,29 +312,68 @@ export function evaluateMissing(pubkey, { height, prev, blockTimeSec = 30 }) {
   };
 }
 
-async function probePorts(data) {
+/*
+ * Port tests are connections to other people's servers, so they are made sparingly. Each
+ * node's two ports are tested at most once in `portProbeMin` minutes (in between, the last
+ * result stands), a few nodes at a time, and with a short timeout. Without this, 96 nodes
+ * meant 192 connections to 96 machines in one burst on every check cycle.
+ */
+export const PROBE_NODES_AT_ONCE = 8;
+const PROBE_TIMEOUT_MS = 4000;
+const DEFAULT_PORT_PROBE_MIN = 5;
+
+// The limit holds for everything that tests ports at the same moment: the check cycles of
+// all networks, "check now" on a node, a node that was just added.
+let probing = 0;
+const probeQueue = [];
+async function withProbeSlot(fn) {
+  if (probing >= PROBE_NODES_AT_ONCE) await new Promise((go) => probeQueue.push(go));
+  else probing++;
+  try {
+    return await fn();
+  } finally {
+    const next = probeQueue.shift();
+    if (next) next(); // the slot goes straight to whoever waited longest
+    else probing--;
+  }
+}
+
+/** The ports of a node that can be tested from outside: [key, label, port]. */
+function probeTargets(data) {
   if (!data.ip || data.ip === '0.0.0.0') return [];
-  const probes = [];
-  if (data.storagePort) probes.push(['storage', 'Storage server', data.storagePort]);
-  if (data.quorumnetPort) probes.push(['quorumnet', 'Quorumnet', data.quorumnetPort]);
-  const results = await Promise.all(probes.map(async ([key, label, port]) => {
+  const list = [];
+  if (data.storagePort) list.push(['storage', 'Storage server', data.storagePort]);
+  if (data.quorumnetPort) list.push(['quorumnet', 'Quorumnet', data.quorumnetPort]);
+  return list;
+}
+
+function probePorts(ip, list, probe) {
+  return Promise.all(list.map(async ([key, label, port]) => {
     try {
-      const ms = await tcpProbe(data.ip, port, 5000);
+      const ms = await probe(ip, port, PROBE_TIMEOUT_MS);
       return { key, label, port, ok: true, ms };
     } catch (e) {
       return { key, label, port, ok: false, error: errMsg(e) };
     }
   }));
-  data.ports = results;
-  return results.filter((r) => !r.ok).map((r) => ({
-    key: `port-${r.key}`, severity: 'warn',
-    message: `${r.label} port ${data.ip}:${r.port} not reachable from monitor (${r.error})`,
-  }));
+}
+
+/** Put the result of a port test (a new one, or the last one) into a node's check result. */
+function applyPorts(r, results) {
+  r.data.ports = results;
+  for (const p of results) {
+    if (!p.ok) r.problems.push({ key: `port-${p.key}`, severity: 'warn', message: `${p.label} port ${r.data.ip}:${p.port} not reachable from monitor (${p.error})` });
+  }
 }
 
 /**
  * Check all masternode targets with one RPC call.
  * Returns Map(targetId -> result).
+ *
+ * The last port test of a node is kept in its track ({ at, key, results, retry }), which is
+ * saved with the rest of the state: a restart does not test everything at once either.
+ * `ctx.forcePortProbe` tests now regardless (one node, on request); `ctx.tcpProbe` replaces
+ * the TCP connection (tests).
  */
 export async function checkMasternodes(targets, ctx) {
   const out = new Map();
@@ -351,16 +390,32 @@ export async function checkMasternodes(targets, ctx) {
   }
   const byKey = new Map((result.master_node_states || []).map((s) => [s.master_node_pubkey, s]));
   const height = result.height;
-  await Promise.all(targets.map(async (t) => {
+  const windowMs = Math.min(1440, Math.max(1, Number(ctx.th?.portProbeMin) || DEFAULT_PORT_PROBE_MIN)) * 60000;
+  const due = [];
+  for (const t of targets) {
     const prev = ctx.prev(t.id);
     const st = byKey.get(t.pubkey);
     const r = st
       ? evaluateMasternode(st, { height, now: ctx.now, th: ctx.th, network: ctx.network, prev, blockTimeSec: ctx.settings.blockTimeSec })
       : evaluateMissing(t.pubkey, { height, prev, blockTimeSec: ctx.settings.blockTimeSec });
-    if (st && t.probePorts !== false && r.data.active) {
-      r.problems.push(...await probePorts(r.data));
-    }
     out.set(t.id, { scope: 'full', ...r });
+    const list = st && t.probePorts !== false && r.data.active ? probeTargets(r.data) : [];
+    if (!list.length) continue;
+    const track = ctx.track ? ctx.track(t.id) : {};
+    const key = [r.data.ip, ...list.map((p) => p[2])].join(':'); // what the kept result is about
+    const last = track.ports && track.ports.key === key && Array.isArray(track.ports.results) ? track.ports : null;
+    const age = last ? ctx.now - last.at : -1;
+    // Inside the window the last result stands: an open alert neither clears nor fires again
+    // because a check did not test. A failure that is new is tested once more at the next
+    // check (`retry`), so that one lost connection is not what an alert is made of.
+    if (last && !ctx.forcePortProbe && !last.retry && age >= 0 && age < windowMs) applyPorts(out.get(t.id), last.results);
+    else due.push({ r: out.get(t.id), list, key, track, last });
+  }
+  await mapLimit(due, PROBE_NODES_AT_ONCE, ({ r, list, key, track, last }) => withProbeSlot(async () => {
+    const results = await probePorts(r.data.ip, list, ctx.tcpProbe || tcpProbe);
+    const failedBefore = new Set((last?.results || []).filter((p) => !p.ok).map((p) => p.key));
+    track.ports = { at: ctx.now, key, results, retry: results.some((p) => !p.ok && !failedBefore.has(p.key)) };
+    applyPorts(r, results);
   }));
   return out;
 }

@@ -20,6 +20,13 @@ import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.security.cert.CertPathValidatorException;
+import java.security.cert.CertificateException;
+
+import javax.net.ssl.SSLException;
+import javax.net.ssl.SSLHandshakeException;
+import javax.net.ssl.SSLPeerUnverifiedException;
+import javax.net.ssl.SSLProtocolException;
 
 /** The setup check against a real HTTP server on this machine. */
 @RunWith(RobolectricTestRunner.class)
@@ -111,6 +118,59 @@ public class ServerCheckTest {
     @Test public void anUnknownNameIsReported() {
         // ".invalid" never resolves (RFC 2606).
         assertEquals(ServerCheck.Outcome.UNKNOWN_HOST, ServerCheck.run("https://monitor.invalid").outcome);
+    }
+
+    /** https asked of a server that has none: it answers in plain text where encryption was expected. */
+    @Test public void anUnencryptedAnswerToHttpsIsToldApart() throws Exception {
+        try (ServerSocket plain = new ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"))) {
+            Thread thread = new Thread(() -> {
+                try (Socket socket = plain.accept()) {
+                    OutputStream out = socket.getOutputStream();
+                    out.write("HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+                            .getBytes(StandardCharsets.ISO_8859_1));
+                    out.flush();
+                    socket.getInputStream().read(new byte[4096]); // the greeting it could not read
+                } catch (IOException e) {
+                    // the client went away
+                }
+            });
+            thread.setDaemon(true);
+            thread.start();
+            assertEquals(ServerCheck.Outcome.NOT_HTTPS,
+                    ServerCheck.run("https://127.0.0.1:" + plain.getLocalPort()).outcome);
+        }
+    }
+
+    /** What Android and the JDK throw, by the cause or the wording they use. */
+    @Test public void secureConnectionFailuresAreSortedByWhatTheOwnerCanDo() {
+        SSLException untrusted = new SSLHandshakeException("java.security.cert.CertPathValidatorException: Trust anchor for certification path not found.");
+        untrusted.initCause(new CertificateException(new CertPathValidatorException("Trust anchor for certification path not found.")));
+        assertEquals(ServerCheck.Outcome.CERTIFICATE, ServerCheck.forTlsFailure(untrusted).outcome);
+        assertEquals(ServerCheck.Outcome.CERTIFICATE,
+                ServerCheck.forTlsFailure(new SSLPeerUnverifiedException("Hostname monitor.example.com not verified")).outcome);
+
+        // Android, https to a plain http port, in the words of both its socket implementations;
+        // and the JDK's words for the same.
+        SSLException plainAndroid = new SSLHandshakeException("Handshake failed");
+        plainAndroid.initCause(new SSLProtocolException("SSL handshake aborted: ssl=0x7b: Failure in SSL library, usually a protocol error\n"
+                + "error:100000f7:SSL routines:OPENSSL_internal:WRONG_VERSION_NUMBER (external/boringssl/src/ssl/tls_record.cc:242 0x7b:0x00000000)"));
+        assertEquals(ServerCheck.Outcome.NOT_HTTPS, ServerCheck.forTlsFailure(plainAndroid).outcome);
+        assertEquals(ServerCheck.Outcome.NOT_HTTPS,
+                ServerCheck.forTlsFailure(new SSLException("Unable to parse TLS packet header")).outcome);
+        assertEquals(ServerCheck.Outcome.NOT_HTTPS,
+                ServerCheck.forTlsFailure(new SSLException("Unsupported or unrecognized SSL message")).outcome);
+
+        // Android 7 to 9 against a server that only speaks TLS 1.3.
+        SSLException tooOld = new SSLHandshakeException("Handshake failed");
+        tooOld.initCause(new SSLProtocolException("SSL handshake aborted: ssl=0x7b: Failure in SSL library, usually a protocol error\n"
+                + "error:1000042e:SSL routines:OPENSSL_internal:TLSV1_ALERT_PROTOCOL_VERSION (external/boringssl/src/ssl/tls_record.cc:587 0x7b:0x00000001)"));
+        ServerCheck.Result version = ServerCheck.forTlsFailure(tooOld);
+        assertEquals(ServerCheck.Outcome.TLS, version.outcome);
+        assertEquals("TLS version not supported", version.detail);
+
+        ServerCheck.Result other = ServerCheck.forTlsFailure(new SSLHandshakeException("Remote host terminated the handshake\nmore"));
+        assertEquals(ServerCheck.Outcome.TLS, other.outcome);
+        assertEquals("Remote host terminated the handshake", other.detail);
     }
 
     @Test public void onlyABooleanCounts() {

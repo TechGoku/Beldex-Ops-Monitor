@@ -42,8 +42,7 @@ public class LauncherActivity extends com.google.androidbrowserhelper.trusted.La
         if (mServer == null) {
             startActivity(new Intent(this, SetupActivity.class).addFlags(Intent.FLAG_ACTIVITY_NO_ANIMATION));
         } else if (mLocked) {
-            Uri page = getUrlForIntent(getIntent());
-            startActivity(LockActivity.intent(this, null, isTrustedIntentUrl(page) ? page : null));
+            startActivity(LockActivity.intent(this, null, getUrlForIntent(getIntent())));
         } else {
             AppLock.touch();
             Shortcuts.publish(this);
@@ -60,14 +59,47 @@ public class LauncherActivity extends com.google.androidbrowserhelper.trusted.La
     /** A link into the monitor (notification, verified app link) opens that page; anything else opens the dashboard. */
     @Override
     protected Uri getLaunchingUrl() {
-        Uri fromIntent = getUrlForIntent(getIntent());
-        return isTrustedIntentUrl(fromIntent) ? fromIntent : mServer;
+        Uri page = getUrlForIntent(getIntent());
+        return page != null ? page : mServer;
+    }
+
+    /**
+     * The page a link asks for, rebuilt on the chosen address: only the path, query and fragment
+     * are taken from the link, and only when it is an http(s) link to that very address. Null for
+     * everything else.
+     *
+     * What reaches the browser is therefore never the text another app sent. A link whose host
+     * merely reads like the monitor's cannot be passed on, and neither can a form for which
+     * Android finds no browser ("HTTPS://", no scheme at all), which would end the app.
+     */
+    @Override
+    protected Uri getUrlForIntent(Intent intent) {
+        Uri link = intent == null ? null : intent.getData();
+        if (!isTrustedIntentUrl(link)) return null;
+        String path = link.getEncodedPath();
+        return mServer.buildUpon()
+                .encodedPath(path == null || path.isEmpty() ? "/" : path)
+                .encodedQuery(link.getEncodedQuery())
+                .encodedFragment(link.getEncodedFragment())
+                .build();
     }
 
     @Override
     protected boolean isTrustedIntentUrl(Uri uri) {
-        return uri != null && mServer != null && uri.isHierarchical()
+        if (uri == null || mServer == null) return false;
+        String scheme = uri.getScheme(); // exactly as written: Android matches schemes case-sensitively
+        return ("https".equals(scheme) || "http".equals(scheme))
                 && ServerAddress.sameOrigin(uri.toString(), mServer.toString());
+    }
+
+    /**
+     * Data the library will not pass on to the browser (a file or share it holds no permission
+     * for) is dropped. The library's own version of this ends a debuggable build at that point,
+     * to make a developer look; here it would let any other app end this one with one intent.
+     */
+    @Override
+    protected void reportRejection(String message, RejectionOutcome outcome) {
+        // Dropped without a word, as in a release build. Nothing is logged: the text names the link.
     }
 
     /**

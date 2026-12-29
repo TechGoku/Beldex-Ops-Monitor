@@ -7,6 +7,7 @@ import android.view.View;
 import android.view.WindowManager;
 import android.widget.TextView;
 
+import androidx.activity.OnBackPressedCallback;
 import androidx.core.graphics.Insets;
 import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowCompat;
@@ -36,6 +37,15 @@ public class LockActivity extends FragmentActivity {
         });
         mMessage = findViewById(R.id.lock_message);
         findViewById(R.id.lock_unlock).setOnClickListener(v -> unlock());
+
+        // Back leaves the app. It must never uncover a dashboard that is still open underneath:
+        // the lock screen can be started on top of one, by a link for instance.
+        getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
+            @Override
+            public void handleOnBackPressed() {
+                if (isTaskRoot()) finish(); else moveTaskToBack(true);
+            }
+        });
 
         if (!AppLock.needsUnlock(this)) {
             proceed();

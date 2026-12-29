@@ -2,6 +2,7 @@ package io.beldex.opsmonitor;
 
 import android.content.Context;
 import android.content.Intent;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -46,12 +47,16 @@ public class SetupActivity extends FragmentActivity {
     private ProgressBar mProgress;
     private TextView mStatus;
     private SwitchCompat mLock;
+    private Button mUseAnyway;
+    private View mUseAnywayHint;
 
     /** Counts checks, so the answer to an abandoned one is ignored. */
     private int mGeneration;
     private boolean mChecking;
     /** The unencrypted origin the owner has been warned about and may now confirm. */
     private String mWarnedOrigin;
+    /** The address whose check has just failed and that the owner may decide to use regardless. */
+    private ServerAddress mUnconfirmed;
     private final CompoundButton.OnCheckedChangeListener mLockListener = (button, on) -> onLockSwitched(on);
 
     @Override
@@ -91,6 +96,9 @@ public class SetupActivity extends FragmentActivity {
         mProgress = findViewById(R.id.setup_progress);
         mStatus = findViewById(R.id.setup_status);
         mLock = findViewById(R.id.setup_lock);
+        mUseAnyway = findViewById(R.id.setup_use_anyway);
+        mUseAnywayHint = findViewById(R.id.setup_use_anyway_hint);
+        mUseAnyway.setOnClickListener(v -> useAnyway());
         ((TextView) findViewById(R.id.setup_version)).setText(getString(R.string.setup_version, BuildConfig.VERSION_NAME));
         ((TextView) findViewById(R.id.setup_subtitle)).setText(
                 current == null ? R.string.setup_subtitle : R.string.settings_subtitle);
@@ -124,6 +132,7 @@ public class SetupActivity extends FragmentActivity {
                 // A new address needs a new check, and a new warning if it is unencrypted.
                 if (mChecking) return;
                 mWarnedOrigin = null;
+                offerToUseAnyway(null);
                 mConnect.setText(R.string.setup_connect);
                 mStatusRow.setVisibility(View.GONE);
             }
@@ -132,9 +141,26 @@ public class SetupActivity extends FragmentActivity {
     }
 
     @Override
+    protected void onStart() {
+        super.onStart();
+        // Left open in the background and come back to later: the settings of a locked app are
+        // behind the lock again, exactly as when they are opened.
+        if (mLock != null && !isFinishing() && ServerStore.get(this) != null && AppLock.needsUnlock(this)) {
+            startActivity(LockActivity.intent(this, LockActivity.THEN_SETTINGS, null));
+            finish();
+        }
+    }
+
+    @Override
     protected void onResume() {
         super.onResume();
         if (mLock != null) showLockState(); // a screen lock may have been added or removed in Android's settings
+    }
+
+    @Override
+    protected void onStop() {
+        AppLock.touch(); // the five minutes count from the moment this screen was left
+        super.onStop();
     }
 
     @Override
@@ -185,6 +211,7 @@ public class SetupActivity extends FragmentActivity {
 
     private void submit() {
         if (mChecking) return;
+        offerToUseAnyway(null);
         final ServerAddress address;
         try {
             address = ServerAddress.parse(mAddress.getText().toString());
@@ -212,9 +239,32 @@ public class SetupActivity extends FragmentActivity {
                     openMonitor();
                 } else {
                     showMessage(messageFor(address, result), R.color.danger);
+                    offerToUseAnyway(address);
                 }
             });
         });
+    }
+
+    /** Shows the way past a failed check for exactly this address, or withdraws it (null). */
+    private void offerToUseAnyway(ServerAddress address) {
+        mUnconfirmed = address;
+        int visibility = address == null ? View.GONE : View.VISIBLE;
+        mUseAnyway.setVisibility(visibility);
+        mUseAnywayHint.setVisibility(visibility);
+    }
+
+    /**
+     * The check is a convenience, not what protects the owner: the browser makes the real
+     * connection, with its own certificate checks. It can fail for a good address (an Android
+     * version that cannot use TLS 1.3 for it, a certificate authority only the browser accepts,
+     * a VPN that covers the browser but not this app), so the owner may overrule it. What an
+     * address may look like (https, or http on a private network after the warning) is not
+     * overruled: that was decided before the check ran.
+     */
+    private void useAnyway() {
+        if (mChecking || mUnconfirmed == null) return;
+        ServerStore.set(this, mUnconfirmed.origin);
+        openMonitor();
     }
 
     private void openMonitor() {
@@ -248,15 +298,23 @@ public class SetupActivity extends FragmentActivity {
         switch (problem) {
             case EMPTY: return R.string.error_empty;
             case HTTPS_REQUIRED: return R.string.error_https_required;
+            case AMBIGUOUS_NAME: return R.string.error_ambiguous_name;
             default: return R.string.error_not_an_address;
         }
     }
 
-    private String messageFor(ServerAddress address, ServerCheck.Result result) {
+    /** What to tell the owner about a failed check, and what to try next. */
+    String messageFor(ServerAddress address, ServerCheck.Result result) {
         switch (result.outcome) {
             case UNKNOWN_HOST: return getString(R.string.error_unknown_host, address.host);
-            case NO_ANSWER: return getString(R.string.error_no_answer, address.origin);
+            case NO_ANSWER: return getString(R.string.error_no_answer, address.origin) + httpHint(address, false);
             case CERTIFICATE: return getString(R.string.error_certificate, address.host);
+            case NOT_HTTPS: return getString(R.string.error_not_https, address.origin) + httpHint(address, true);
+            case TLS:
+                // Android 7 to 9 have no TLS 1.3 of their own; the browser brings its own.
+                return getString(R.string.error_tls, address.host, result.detail)
+                        + (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q ? " " + getString(R.string.error_tls_old_android) : "")
+                        + httpHint(address, false);
             case REDIRECT:
                 return result.detail == null
                         ? getString(R.string.error_redirect_unknown)
@@ -264,6 +322,16 @@ public class SetupActivity extends FragmentActivity {
             case NOT_A_MONITOR: return getString(R.string.error_not_a_monitor, address.origin, result.detail);
             default: return getString(R.string.error_generic, address.origin, result.detail);
         }
+    }
+
+    /**
+     * "192.168.1.20:8787" without a scheme is tried with https like every other address, but a
+     * test monitor on a private network often has none: say what to enter instead. Also said
+     * when https was typed and the answer was not encrypted (certain).
+     */
+    private String httpHint(ServerAddress address, boolean certain) {
+        if (!address.encrypted || !address.local || (address.schemeGiven && !certain)) return "";
+        return " " + getString(R.string.hint_try_http, "http://" + address.origin.substring("https://".length()));
     }
 
     private void hideKeyboard() {

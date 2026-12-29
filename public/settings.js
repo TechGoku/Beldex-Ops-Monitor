@@ -2,21 +2,24 @@
    phone pairing and the guided setup. */
 import {
   el, $, put, morph, badge, glyph, icon, toast, act, copy, confirmSheet, promptSheet,
-  num, dur, ago, when, txt, arr, obj, plural,
+  num, dur, ago, when, txt, arr, obj, plural, own,
 } from './ui.js';
 import { qrSvg } from './qr.js';
 import { ring } from './charts.js';
 import { NETWORKS } from './importer.js';
 import * as pk from './passkeys.js';
 import {
-  S, api, refresh, render, desktop, NET_LABEL, saveSettings, testChannel, pause, signOut, getTheme, setTheme,
-  isIOS, isStandalone, isInstalled, canInstall, installButton, enablePush, disablePush, checkPush,
+  S, api, refresh, render, desktop, NET_LABEL, saveSettings, testChannel, pause, signOut, forgetPush, getTheme, setTheme,
+  isIOS, isStandalone, isInstalled, canInstall, installButton, enablePush, disablePush, checkPush, localOnly, LOCAL_ONLY,
   pageHead, section, group, card, foot, seg, toggle, withReveal,
   rowSwitch, rowInline, rowField, rowActions, rowText, rowNav, copyBtn,
 } from './core.js';
 import { discoverPanel, backupSection, backupSheet, setupState } from './manage.js';
 
 const btn = (label, onclick, cls = '') => el('button', { type: 'button', class: `btn ${cls}`, onclick }, label);
+/** A row saying why something is not offered by a monitor that runs inside the desktop app. */
+const localOnlyRow = (consequence) => el('div', { class: 'row' }, glyph('info', { size: 20 }), el('div', { class: 'grow s' }, `${LOCAL_ONLY}, so ${consequence}`));
+const PHONE_VIA_CHANNEL = 'To get alerts on your phone, add Slack, Telegram, ntfy or a webhook.';
 const tile = (ico, color) => el('span', { class: `ico-tile c-${color}` }, icon(ico, { size: 17, stroke: 2 }));
 const rebuild = () => render('rebuild');
 
@@ -61,7 +64,7 @@ const SECTIONS = {
   appearance: 'Appearance',
   backup: 'Backup and restore',
 };
-export const settingsTitle = (arg) => SECTIONS[arg] || null;
+export const settingsTitle = (arg) => own(SECTIONS, arg);
 const wide = window.matchMedia('(min-width: 900px)');
 
 function pushSummary() {
@@ -151,7 +154,7 @@ function updateNav() {
 async function save(patch, msg) { await saveSettings(patch, msg); updateNav(); }
 
 export function settingsView(arg) {
-  const sec = SECTIONS[arg] ? arg : null;
+  const sec = own(SECTIONS, arg) ? arg : null;
   const shown = sec || 'devices';
   const cur = sec || (wide.matches ? 'devices' : null);
   const pane = el('div', { class: 'settings-pane' }, el('h2', { class: 'pane-title' }, SECTIONS[shown]), PANES[shown]());
@@ -196,8 +199,12 @@ function devicesPane() {
   }
   out.push(section('This device', group(rows), foot('Critical alerts stay on screen until you act, and have an Acknowledge button.')));
 
-  out.push(section('Add a phone or another computer', card(pairPanel()),
-    foot('The QR code signs the device in once (valid for 10 minutes) and walks it through installing the app and turning on notifications. No password typing on the phone.')));
+  if (localOnly()) {
+    out.push(section('Your phone', group(localOnlyRow(`a phone cannot open it, be paired with it or get its push notifications. ${PHONE_VIA_CHANNEL}`))));
+  } else {
+    out.push(section('Add a phone or another computer', card(pairPanel()),
+      foot('The QR code signs the device in once (valid for 10 minutes) and walks it through installing the app and turning on notifications. No password typing on the phone.')));
+  }
 
   const devs = arr(d.pushDevices);
   out.push(section(`Devices that receive push · ${devs.length}`, devs.length ? group(devs.map((dev) => el('div', { class: 'row' },
@@ -208,7 +215,7 @@ function devicesPane() {
       await api(`/api/push/devices/${encodeURIComponent(dev.id)}`, { method: 'DELETE' });
       await refresh(); await checkPush(); rebuild();
     }), 'small danger'))))
-    : card(el('span', { class: 'muted' }, 'None yet. Turn on push above, or pair a phone.'))));
+    : card(el('span', { class: 'muted' }, localOnly() ? 'None yet.' : 'None yet. Turn on push above, or pair a phone.'))));
 
   const desk = toggle(obj(n.desktop).enabled !== false);
   desk.addEventListener('change', () => save({ notify: { desktop: { enabled: desk.checked } } }).catch(() => { desk.checked = !desk.checked; }));
@@ -345,8 +352,9 @@ function slackPane() {
       rowField('Signing secret', withReveal(secret), 'Lets the monitor check that a command really comes from your Slack app.', secret),
       urlRow('Slash command — Request URL', '/api/slack/commands'),
       urlRow('Interactivity — Request URL', '/api/slack/actions')),
-    foot(S.data.publicUrl ? 'Slack must be able to reach these two addresses from the internet. Save with the button above.'
-      : 'These addresses use the address you opened the dashboard with; Slack must be able to reach them from the internet. Set PUBLIC_URL on the server to use another one. Save with the button above.')),
+    foot(localOnly() ? `${LOCAL_ONLY}, so Slack cannot deliver commands or button presses to it. Alerts are still sent to the channel.`
+      : S.data.publicUrl ? 'Slack must be able to reach these two addresses from the internet. Save with the button above.'
+        : 'These addresses use the address you opened the dashboard with; Slack must be able to reach them from the internet. Set PUBLIC_URL on the server to use another one. Save with the button above.')),
     section('Setup', guide('How to create the Slack app', !sl.botTokenSet,
       'On api.slack.com/apps choose “Create New App” → “From scratch”.',
       ['Under “OAuth & Permissions” add the bot scope ', el('code', {}, 'chat:write'), ', then “Install to Workspace”.'],
@@ -412,7 +420,8 @@ function thresholdsPane() {
   const GROUPS_TH = [
     ['Chain and daemons', [['heightLagWarn', 'Daemon lag warning', 'blocks'], ['heightLagCrit', 'Daemon lag critical', 'blocks'], ['stallMin', 'Height stall', 'minutes'],
       ['explorerLagWarn', 'Explorer lag warning', 'blocks'], ['explorerLagCrit', 'Explorer lag critical', 'blocks'], ['missedVotesWarn', 'Missed votes warning', null],
-      ['peerWarnMin', 'Fewest peers', null], ['servicePingStaleMin', 'Storage / BelNet ping stale', 'minutes']]],
+      ['peerWarnMin', 'Fewest peers', null], ['servicePingStaleMin', 'Storage / BelNet ping stale', 'minutes'],
+      ['portProbeMin', 'Test master node ports at most every', 'minutes']]],
     ['Servers', [['agentStaleMin', 'Agent silent after', 'minutes'], ['diskWarnPct', 'Disk warning', '%'], ['diskCritPct', 'Disk critical', '%'], ['memWarnPct', 'Memory warning', '%'],
       ['loadWarnPerCpu', 'Load per CPU warning', null], ['clockSkewWarnSec', 'Clock skew warning', 'seconds']]],
     ['Websites and certificates', [['httpLatencyWarnMs', 'Slow response', 'milliseconds'], ['certWarnDays', 'TLS expiry warning', 'days left'], ['certCritDays', 'TLS expiry critical', 'days left']]],
@@ -420,7 +429,8 @@ function thresholdsPane() {
   const inputs = {};
   return [
     section('Check interval', group(rowInline('Seconds between checks', checkSec),
-      rowActions(btn('Save', act(() => save({ intervals: { checkSec: Number(checkSec.value) } }, 'Check interval saved')), 'primary small')))),
+      rowActions(btn('Save', act(() => save({ intervals: { checkSec: Number(checkSec.value) } }, 'Check interval saved')), 'primary small'))),
+    foot('300 seconds (five minutes) is the default: chain, website and port checks follow it. Servers with an agent report every minute on their own, so a problem there still shows up quickly. A shorter interval finds problems sooner but contacts other people’s servers more often.')),
     GROUPS_TH.map(([title, list]) => section(title, group(list.filter(([k]) => s.thresholds[k] !== undefined).map(([k, label, unit]) => {
       inputs[k] = el('input', { type: 'number', step: 'any', value: s.thresholds[k], inputmode: 'decimal' });
       return rowInline(label, inputs[k], unit);
@@ -440,7 +450,8 @@ function statusPagePane() {
     rowSwitch('Publish the status page', on, `${shown} of ${plural(d.targets.length, 'target')} marked for it`),
     rowField('Title', title),
     rowActions(btn('Save', act(async () => { await save({ statusPage: { enabled: on.checked, title: title.value } }, 'Status page saved'); rebuild(); }), 'primary small'),
-      sp.enabled ? el('a', { class: 'btn small', href: '/status', target: '_blank', rel: 'noopener' }, 'Open status page', icon('external', { size: 14 })) : null)),
+      sp.enabled && !localOnly() ? el('a', { class: 'btn small', href: '/status', target: '_blank', rel: 'noopener' }, 'Open status page', icon('external', { size: 14 })) : null),
+    localOnly() ? localOnlyRow('nobody else can open its status page. The setting is kept for when you move this setup to a hosted monitor.') : null),
   foot('A page anyone can open without signing in. It shows only the names, state and daily uptime of targets you mark for it — never addresses, keys or alert details. Mark targets in their Edit form or with Select on the dashboard.'));
 }
 
@@ -460,7 +471,7 @@ function accessPane() {
       if (!await confirmSheet({ title: 'Remove read-only access?', message: 'Everyone who signed in with the read-only password is signed out.', confirm: 'Remove', destructive: true })) return;
       await setViewer('', 'Read-only access removed');
     }), 'small danger') : null)),
-  foot('For people who should see everything but change nothing. RPC addresses, notes, devices and channel settings stay hidden from them.'));
+  foot('For people who should see everything but change nothing. Passwords inside addresses, notes, devices and channel settings stay hidden from them.'));
 }
 
 function passkeyGroup() {
@@ -569,10 +580,11 @@ function securityPane() {
     section('Sessions', group(rowActions(btn('Sign out', act(signOut), 'small'),
       btn('Sign out all devices', act(async () => {
         if (!await confirmSheet({ title: 'Sign out every device?', message: `All phones, computers and the desktop app have to sign in again — including this one.${keys ? ' Passkeys stay registered; delete them above to take access away from a device.' : ''}`, confirm: 'Sign out all', destructive: true })) return;
+        await forgetPush(); // while this session can still tell the monitor to forget the device
         await api('/api/logout-all', { method: 'POST' });
         await signOut();
       }), 'small danger'))),
-    foot(`Use this when a device was lost or someone should no longer have access.${keys ? ' A lost device that has a passkey can still sign in until you delete that passkey.' : ''}`)),
+    foot(`Signing out also turns off push notifications in this browser, so a signed-out device gets no more alert texts. Use “Sign out all devices” when a device was lost or someone should no longer have access — and remove that device under “This device and your phones”, or it keeps receiving push.${keys ? ' A lost device that has a passkey can still sign in until you delete that passkey.' : ''}`)),
   ];
 }
 
@@ -725,9 +737,9 @@ export function setupView() {
             el('a', { class: 'btn small', href: '#/add/server' }, 'Add a server or exit node'),
             el('a', { class: 'btn small', href: '#/add' }, 'Add something else'),
             el('a', { class: 'btn small', href: '#/import' }, 'Import a list')))),
-      step('device', 'Get alerts on a device', done.device ? 'At least one device receives push notifications.' : 'Your phone, this computer, or both.',
+      step('device', 'Get alerts on a device', done.device ? 'At least one device receives push notifications.' : localOnly() ? 'This computer. Your phone is reached through a channel in the next step.' : 'Your phone, this computer, or both.',
         box('This device', el('a', { class: 'btn small primary', href: '#/welcome' }, 'Install and turn on notifications')),
-        box('Your phone', pairPanel())),
+        box('Your phone', localOnly() ? el('p', { class: 'small muted' }, `${LOCAL_ONLY}, so a phone cannot be paired with it. ${PHONE_VIA_CHANNEL}`) : pairPanel())),
       step('channel', 'Add a second channel', 'A second path in case one service is down. Pick any.',
         el('div', { class: 'inline' }, chan('slack', 'Slack bot'), chan('telegram', 'Telegram'), chan('ntfy', 'ntfy'), chan('webhook', 'Webhook'))),
       step('backup', 'Save a backup', done.backup ? `Saved from this browser ${ago(Number(localStorage.getItem('backupSavedAt')))}.` : 'One encrypted file with everything, so a new server is set up in a minute.',

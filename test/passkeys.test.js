@@ -260,6 +260,46 @@ test('passkeys: failed attempts count against the same limit as wrong passwords'
   assert.equal((await anon('/api/login', 'POST', { password: PASS })).status, 429);
 });
 
+test('passkeys: asking for sign-in challenges cannot push out a sign-in in progress, and made-up tokens are not held against anyone', async () => {
+  const { app, browser, register, warnings } = await startApp();
+  const phone = new Authenticator();
+  await register(await browser().login(), phone);
+
+  // The fingerprint prompt is on the user's screen...
+  const user = browser();
+  const mine = (await user('/api/passkeys/login/options', 'POST', {})).json;
+  // ...while someone else asks for challenges as fast as they can. Before, 200 were kept and the
+  // oldest dropped: the user's sign-in failed, and the failure was counted against the user.
+  const flood = browser();
+  for (let i = 0; i < 300; i++) assert.equal((await flood('/api/passkeys/login/options', 'POST', {})).status, 200);
+  assert.equal(app.auth.attempts.size, 0);
+  assert.deepEqual((await user('/api/passkeys/login', 'POST', { token: mine.token, response: phone.get(mine.options) })).json, { ok: true, role: 'admin' });
+
+  // Tokens that were never issued, were changed, or were used already: refused like any failure...
+  const anon = browser();
+  const fresh = async () => (await anon('/api/passkeys/login/options', 'POST', {})).json;
+  const { token, options } = await fresh();
+  const [exp, challenge, mac] = token.split('.');
+  assert.equal(challenge, options.challenge);
+  const notOurs = ['made-up', `${exp}.${challenge}.${'A'.repeat(mac.length)}`, `${Number(exp) + 60000}.${challenge}.${mac}`, `${exp}.${'B'.repeat(challenge.length)}.${mac}`,
+    `${exp}.${challenge}`, `${token}.x`, mine.token, '', null, 5, {}, ['x']];
+  for (let round = 0; round < 2; round++) {
+    for (const t of notOurs) {
+      const r = await anon('/api/passkeys/login', 'POST', { token: t, response: phone.get(options) });
+      assert.deepEqual([r.status, r.json], [401, FAILED], JSON.stringify(t));
+    }
+  }
+  // ...but not counted: nobody tried a credential, and counting would let anyone lock the real user out.
+  assert.equal(app.auth.attempts.size, 0);
+  assert.ok(warnings.filter((w) => /unknown, expired or already used challenge token/.test(w)).length >= notOurs.length * 2, 'the reason is in the log');
+  // The untouched token still works once; an attempt with a real token and the wrong device counts, as before.
+  assert.equal((await anon('/api/passkeys/login', 'POST', { token, response: phone.get(options) })).status, 200);
+  anon.jar.cookie = '';
+  const next = await fresh();
+  assert.equal((await anon('/api/passkeys/login', 'POST', { token: next.token, response: new Authenticator().get(next.options) })).status, 401);
+  assert.equal(app.auth.attempts.get('127.0.0.1').count, 1);
+});
+
 test('passkeys: the site address comes from PUBLIC_URL, or from "localhost" — never from other request headers', async () => {
   // PUBLIC_URL set: whatever Host or Origin a request claims changes nothing.
   const fixed = await startApp();
@@ -293,10 +333,30 @@ test('passkeys: the site address comes from PUBLIC_URL, or from "localhost" — 
   const elsewhere = Object.assign(new Authenticator(`http://localhost:${port + 1}`), { id: laptop.id, keys: laptop.keys, counter: laptop.counter });
   assert.equal((await signIn(browser(`localhost:${port}`), elsewhere)).status, 401);
   assert.equal(app.store.auth.passkeys.length, 1);
+  // "localhost" with any other port is not this monitor. Before, the port in the Host header decided
+  // which page's signature was expected, so the answer given to a page on another port was accepted
+  // by whoever sent it on with that port in the header.
+  for (const host of [`localhost:${port + 1}`, 'localhost', 'localhost:80', `LOCALHOST:${port + 1}`]) {
+    const other = browser(host);
+    assert.equal((await other('/api/session')).json.passkeysAvailable, false, host);
+    assert.deepEqual((await other('/api/passkeys/login/options', 'POST', {})).json, SETUP, host);
+    const o = (await browser(`localhost:${port}`)('/api/passkeys/login/options', 'POST', {})).json;
+    const r = await other('/api/passkeys/login', 'POST', { token: o.token, response: elsewhere.get(o.options) });
+    assert.deepEqual([r.status, r.json, other.jar.cookie], [400, SETUP, ''], host);
+  }
+  assert.equal((await signIn(browser(`LocalHost:${port}`), laptop)).status, 200, 'the real page still signs in');
 
   // An http PUBLIC_URL that is not localhost cannot have passkeys (browsers refuse them there).
   const plain = await startApp({ publicUrl: 'http://monitor.lan:8787' });
   assert.equal((await plain.browser(`localhost:${plain.port}`)('/api/session')).json.passkeysAvailable, false);
+  // Nor can an address that is an IP: a passkey belongs to a domain name, and no browser makes one for a number.
+  for (const publicUrl of ['https://10.1.2.3', 'https://[2001:db8::1]:8443', 'http://127.0.0.1:8787']) {
+    const numeric = await startApp({ publicUrl });
+    const b = await numeric.browser().login();
+    assert.equal((await b('/api/session')).json.passkeysAvailable, false, publicUrl);
+    assert.deepEqual((await b('/api/passkeys/register/options', 'POST', {})).json, SETUP, publicUrl);
+  }
+  assert.equal((await (await startApp({ publicUrl: 'http://localhost:8787' })).browser()('/api/session')).json.passkeysAvailable, true);
 });
 
 test('passkeys: read-only users cannot manage them, and they never leave the server', async () => {

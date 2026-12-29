@@ -74,12 +74,15 @@ self.addEventListener('notificationclick', (event) => {
   const target = new URL(url && url.startsWith('#') ? `/${url}` : (url || '/'), self.location.origin).href;
   event.waitUntil((async () => {
     const all = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
-    for (const c of all) {
-      if (new URL(c.url).origin === self.location.origin) {
-        await c.focus();
-        c.postMessage({ type: 'navigate', url: target });
-        return;
-      }
+    // Only a window that shows the dashboard can go to the alert: the status page or a text
+    // file of this site opened in another tab would get the focus and stay where it is.
+    const dashboard = all.find((c) => {
+      try { const u = new URL(c.url); return u.origin === self.location.origin && (u.pathname === '/' || u.pathname === '/index.html'); } catch { return false; }
+    });
+    if (dashboard) {
+      try { await dashboard.focus(); } catch { /* it is told where to go all the same */ }
+      dashboard.postMessage({ type: 'navigate', url: target });
+      return;
     }
     await self.clients.openWindow(target);
   })());

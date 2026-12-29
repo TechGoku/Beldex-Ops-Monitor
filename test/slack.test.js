@@ -74,7 +74,10 @@ async function startApp({ configure = true } = {}) {
     const r = await admin('/api/settings', 'PUT', { notify: { webpush: { enabled: false }, desktop: { enabled: false }, slack: { enabled: true, botToken: TOKEN, channel: CHANNEL, signingSecret: SECRET } } });
     assert.equal(r.status, 200, r.text);
   }
-  // What Slack sends: a signed form post, without our cookie or CSRF header.
+  // What Slack sends: a signed form post, without our cookie or CSRF header. Like Slack, the
+  // helpers below put a fresh trigger id into every request, so no two are the same bytes.
+  let triggers = 0;
+  const trigger = () => `${Date.now()}.${++triggers}.${crypto.randomBytes(8).toString('hex')}`;
   const slackPost = async (p, fields, opts = {}) => {
     const body = new URLSearchParams(fields).toString();
     const { ts, sig } = sign(body, opts);
@@ -85,9 +88,9 @@ async function startApp({ configure = true } = {}) {
     return { status: r.status, text, json };
   };
   const command = (text, { secret, ts, sig, ...extra } = {}) => slackPost('/api/slack/commands',
-    { command: '/beldex', text, channel_id: CHANNEL, channel_name: 'ops', user_id: 'U0AAA111', response_url: `${hooksBase}commands/1`, ...extra }, { secret, ts, sig });
+    { command: '/beldex', text, channel_id: CHANNEL, channel_name: 'ops', user_id: 'U0AAA111', response_url: `${hooksBase}commands/1`, trigger_id: trigger(), ...extra }, { secret, ts, sig });
   const action = (actionId, value, { secret, ts, sig, ...extra } = {}) => slackPost('/api/slack/actions', {
-    payload: JSON.stringify({ type: 'block_actions', user: { id: 'U0BBB222' }, channel: { id: CHANNEL, name: 'ops' }, actions: [{ action_id: actionId, value }], response_url: `${hooksBase}actions/1`, ...extra }),
+    payload: JSON.stringify({ type: 'block_actions', user: { id: 'U0BBB222' }, channel: { id: CHANNEL, name: 'ops' }, actions: [{ action_id: actionId, value }], response_url: `${hooksBase}actions/1`, trigger_id: trigger(), ...extra }),
   }, { secret, ts, sig });
   return { app, base, admin, api, hooks, hooksBase, slackPost, command, action };
 }
@@ -222,6 +225,43 @@ test('slack: endpoints exist only when set up, and only for requests Slack signe
   assert.equal((await slackPost('/api/slack/actions', {})).status, 400);
   assert.equal((await slackPost('/api/slack/commands', { ssl_check: '1' })).status, 200);
   assert.equal((await slackPost('/api/slack/commands', { text: 'x'.repeat(300 * 1024) })).status, 413);
+});
+
+test('slack: a signed request is obeyed once — a copy of it sent again is refused', async () => {
+  const { app, base, command } = await startApp();
+  // Someone who can read one request on its way (a proxy log, a debugging tool) has a body and
+  // a signature that stay valid for five minutes. Before, sending them again paused the alerts again.
+  const body = new URLSearchParams({ command: '/beldex', text: 'pause 600', channel_id: CHANNEL, user_id: 'U0AAA111', trigger_id: '13345224609.738474920.8088930838d88f008e0' }).toString();
+  const { ts, sig } = sign(body, { ts: Math.floor(Date.now() / 1000) - 120 });
+  const send = (path = '/api/slack/commands') => fetch(base + path, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded', 'x-slack-request-timestamp': ts, 'x-slack-signature': sig }, body });
+  assert.equal((await send()).status, 200);
+  assert.ok(app.store.settings.notify.pausedUntil > Date.now());
+  assert.match((await command('resume')).json.text, /resumed/);
+  const again = await send();
+  assert.deepEqual([again.status, await again.json()], [401, { error: 'Invalid Slack signature' }]);
+  assert.equal((await send('/api/slack/actions')).status, 401, 'nor on the other endpoint');
+  assert.equal(app.store.settings.notify.pausedUntil, 0, 'the copy changed nothing');
+  // The same command typed again is a new request with a new signature.
+  assert.match((await command('pause 600')).json.text, /paused/);
+  assert.match((await command('pause 600')).json.text, /paused/);
+
+  // What is remembered is bounded by time: once a signature is too old to be accepted, it is forgotten.
+  const { slack } = app;
+  const now = Date.now();
+  const at = (sec) => { const b = `text=status&n=${sec}`; const x = sign(b, { ts: sec }); return [{ 'x-slack-request-timestamp': x.ts, 'x-slack-signature': x.sig }, Buffer.from(b)]; };
+  const t0 = Math.floor(now / 1000);
+  slack.seen.clear();
+  assert.equal(slack.verify(...at(t0), now), true);
+  assert.equal(slack.verify(...at(t0), now + 299_000), false, 'still inside the window: remembered');
+  assert.equal(slack.verify(...at(t0 + 250), now + 250_000), true);
+  assert.equal(slack.seen.size, 2);
+  assert.equal(slack.verify(...at(t0 + 400), now + 400_000), true);
+  assert.deepEqual(slack.seen.size, 2, 'the first one has expired and is gone');
+  assert.equal(slack.verify(...at(t0), now + 400_000), false, 'and is refused for its age now');
+  // A request that does not verify is not remembered.
+  const [h, b] = at(t0 + 401);
+  assert.equal(slack.verify({ ...h, 'x-slack-signature': 'v0=00' }, b, now + 401_000), false);
+  assert.equal(slack.verify(h, b, now + 401_000), true);
 });
 
 // ---------------------------------------------------------------- slash command

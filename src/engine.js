@@ -4,7 +4,7 @@ import { checkDaemon } from './checks/daemon.js';
 import { checkHttp } from './checks/http.js';
 import { checkTcp } from './checks/tcp.js';
 import { evaluateServer, sanitizeReport, silentAfterSec } from './checks/server.js';
-import { NETWORKS, thresholdsFor } from './store.js';
+import { NETWORKS, DEFAULT_CHECK_SEC, thresholdsFor } from './store.js';
 import { SEV, errMsg, fmtDuration, mapLimit, httpRequest, dayKey, maintenanceEnd } from './util.js';
 import { recordDay, recordIncident, recordMetrics, recordReward, buildReport } from './records.js';
 import { escHtml, escMrkdwn } from './notify/index.js';
@@ -64,9 +64,10 @@ function digest(kind, list) {
 }
 
 export class Engine {
-  constructor(store, notifier, { log = console, onUpdate = () => {}, heartbeatUrl = '' } = {}) {
+  constructor(store, notifier, { log = console, onUpdate = () => {}, heartbeatUrl = '', tcpProbe = null } = {}) {
     this.store = store;
     this.heartbeatUrl = heartbeatUrl;
+    this.tcpProbe = tcpProbe; // tests only: stands in for the TCP connection of a port test
     this.notifier = notifier;
     this.log = log;
     this.onUpdate = onUpdate;
@@ -96,14 +97,18 @@ export class Engine {
 
   start() {
     const tick = async () => {
+      const began = Date.now();
       try {
         await this.runCycle();
       } catch (e) {
         this.log.error(`[engine] cycle failed: ${e.stack || e}`);
       }
       if (this.stopped) return;
-      const sec = Math.max(15, Number(this.store.settings.intervals.checkSec) || 60);
-      this.timer = setTimeout(tick, sec * 1000);
+      const sec = Math.max(15, Number(this.store.settings.intervals.checkSec) || DEFAULT_CHECK_SEC);
+      // Counted from start to start, so checks keep their rhythm however long one takes: with
+      // the default interval that is one result in every 5-minute slot of the history, instead
+      // of a slot without one each time the delay has added up. Never less than 15 s of rest.
+      this.timer = setTimeout(tick, Math.max(15000, sec * 1000 - (Date.now() - began)));
     };
     tick();
   }
@@ -156,6 +161,7 @@ export class Engine {
       pool: this.pool(net),
       prev: (id) => this.rt.results[id]?.data,
       track: (id) => this.track(id),
+      tcpProbe: this.tcpProbe,
     };
   }
 
@@ -270,7 +276,7 @@ export class Engine {
       const now = Date.now();
       // After a suspend or a long stall no reports could arrive either: start waiting afresh.
       const gapSec = (now - (this.lastCycleDone || now)) / 1000;
-      if (gapSec > (Number(this.store.settings.intervals.checkSec) || 60) + this.th.agentStaleMin * 60) this.watchingSince = now;
+      if (gapSec > (Number(this.store.settings.intervals.checkSec) || DEFAULT_CHECK_SEC) + this.th.agentStaleMin * 60) this.watchingSince = now;
       const nets = this.activeNetworks();
       const sysProblems = [];
       await Promise.all(nets.map(async (net) => {
@@ -347,6 +353,7 @@ export class Engine {
       await this.refreshReference(net, now); // first target on a new network
     }
     const ctx = this.ctx(now, net);
+    ctx.forcePortProbe = true; // asked for by a person, for this one node: test its ports now, whenever they were last tested
     const r = t.type === 'masternode' ? (await checkMasternodes([t], ctx)).get(t.id) : await this.runCheck(t, ctx);
     this.processResult(t, r, now);
     await this.flushOutbox();

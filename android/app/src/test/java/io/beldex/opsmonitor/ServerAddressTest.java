@@ -103,6 +103,45 @@ public class ServerAddressTest {
         rejected("javascript:alert(1)", ServerAddress.Problem.NOT_AN_ADDRESS);
     }
 
+    /** Android's conversion turns "ß" into "ss" and drops joiners; browsers do not. No guessing which was meant. */
+    @Test public void namesBrowsersReadDifferentlyNeedTheirPunycodeForm() throws Exception {
+        rejected("stra\u00dfe.example", ServerAddress.Problem.AMBIGUOUS_NAME);
+        rejected("STRA\u1e9eE.example", ServerAddress.Problem.AMBIGUOUS_NAME);
+        rejected("https://\u03b2\u03cc\u03bb\u03bf\u03c2.example", ServerAddress.Problem.AMBIGUOUS_NAME);
+        rejected("mon\u200ditor.example.com", ServerAddress.Problem.AMBIGUOUS_NAME);
+        rejected("mon\u200citor.example.com:8443", ServerAddress.Problem.AMBIGUOUS_NAME);
+        assertFalse(ServerAddress.sameOrigin("https://ops.stra\u00dfe.de/", "https://ops.strasse.de/"));
+
+        assertEquals("https://xn--strae-oqa.example", origin("xn--strae-oqa.example"));
+        assertEquals("https://xn--mnchen-3ya.example", origin("m\u00fcnchen.example"));
+        // Only the name matters: a path may contain them.
+        assertEquals("https://monitor.example.com", origin("https://monitor.example.com/stra\u00dfe"));
+    }
+
+    @Test public void itIsKnownWhetherTheSchemeWasTypedAndWhetherTheAddressIsPrivate() throws Exception {
+        ServerAddress bare = ServerAddress.parse("192.168.1.20:8787");
+        assertTrue(bare.encrypted);
+        assertTrue(bare.local);
+        assertFalse(bare.schemeGiven);
+
+        ServerAddress typed = ServerAddress.parse("https://192.168.1.20:8787");
+        assertTrue(typed.local);
+        assertTrue(typed.schemeGiven);
+
+        ServerAddress named = ServerAddress.parse("nas.local");
+        assertTrue(named.local);
+        assertFalse(named.loopback);
+
+        ServerAddress here = ServerAddress.parse("localhost:8787");
+        assertTrue(here.local);
+        assertTrue(here.loopback);
+        assertFalse(here.schemeGiven);
+
+        ServerAddress out = ServerAddress.parse("monitor.example.com");
+        assertFalse(out.local);
+        assertFalse(out.schemeGiven);
+    }
+
     @Test public void sameOriginComparesNormalisedAddresses() {
         assertTrue(ServerAddress.sameOrigin("https://monitor.example.com/#/alerts", "MONITOR.example.com:443"));
         assertFalse(ServerAddress.sameOrigin("https://monitor.example.com", "https://monitor.example.com:8443"));

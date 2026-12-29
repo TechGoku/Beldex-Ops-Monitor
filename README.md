@@ -48,6 +48,8 @@ Light and dark themes follow the system (or pick one in Settings). The pictures 
 
 Plus edge events in the log (optionally pushed): block reward received, IP change, version upgrades, service restarts, BelNet address change.
 
+HTTP and explorer checks follow up to five redirects and judge the page they end on. A redirect that leads from a public site into a private or loopback address is not followed and is reported as critical ("Redirects to a private address"); monitor the internal address directly, or set the expected status to the 3xx code, if that is what the site is meant to do.
+
 Protocol numbers come from `Beldex-Coin/beldex` (`cryptonote_config.h`: 30 s blocks; uptime proofs hourly with 2h05m validity on mainnet, every 10 min with 21 min validity on testnet/devnet; RPC ports 19091 / 29091 / 39091). Default public RPC nodes are the ones the official apps ship with (mainnet: Master Node Monitor; testnet: the Flutter wallet).
 
 ## Networks: mainnet, testnet, devnet together
@@ -66,12 +68,15 @@ It checks the server first (ports 80/443 free, Docker running, the domain's DNS 
 
 | | |
 |---|---|
-| `sudo ./deploy/install.sh --domain monitor.example.com --email you@example.com --yes` | no questions asked (for automation); `--heartbeat URL` sets the dead-man's switch |
-| `sudo ./deploy/install.sh --local` | trial without a domain: no HTTPS proxy, dashboard on `127.0.0.1:8787` only (reach it through an SSH tunnel). Phone push and fingerprint sign-in need HTTPS, so they are off in this mode |
+| `sudo ./deploy/install.sh --domain monitor.example.com --email you@example.com --yes` | no questions asked (for automation); `--heartbeat URL` sets the dead-man's switch. Without a terminal (cron, cloud-init, `ssh` without `-t`) `--yes` is required: the installer stops rather than guess an answer |
+| `sudo ./deploy/install.sh --local` | trial without a domain: no HTTPS proxy, dashboard on `127.0.0.1:8787` only (reach it through an SSH tunnel). Phone push and fingerprint sign-in need HTTPS, so they are off in this mode Agents on other servers cannot report to it; only an agent on the same server can, with `--url http://127.0.0.1:8787` |
 | `sudo ./deploy/update.sh` | pull, rebuild, restart and wait until it reports healthy |
-| `sudo ./deploy/backup.sh` | copy the data volume to `./backups/` (contains secrets; mode 600) |
+| `sudo ./deploy/backup.sh [DIR]` | copy the data volume to `./backups/` or `DIR` (contains secrets; mode 600). A directory that already exists keeps its permissions; a relative `DIR` is taken from where you run the command |
 
-Running the installer again keeps your `.env` and password.
+Running the installer again keeps your `.env` and password. Give `--email` or `--heartbeat` again to change just those. An empty `ADMIN_PASSWORD` in `.env` is left empty: the monitor keeps the password it has.
+
+- If Docker is installed without `docker compose`, the installer names the package to add (`docker-compose-v2` for Ubuntu/Debian's `docker.io`, `docker-compose-plugin` for Docker's own packages) and stops. It never reinstalls an existing Docker.
+- The DNS check asks this server's own resolver, so a line for the domain in `/etc/hosts` (common when the hostname is the domain) makes it report that address, such as 127.0.1.1. If in doubt: `dig +short monitor.example.com` from another machine.
 
 Manual Docker equivalent:
 
@@ -107,7 +112,7 @@ The fastest way is **Import → Find my masternodes**: enter a wallet address (o
 
 Imported servers get fresh agent tokens, shown once with their install commands. **Export** (Settings or Import page) offers two files:
 
-- **Targets list** — targets and non-secret settings as plain JSON. Passwords, bot tokens, webhook URLs and ntfy topics are not in it.
+- **Targets list** — targets and non-secret settings as plain JSON. Passwords, bot tokens, webhook URLs and ntfy topics are not in it, and a password written into an address (`http://user:password@host`) is removed. The file still imports, into the same monitor without duplicates.
 - **Full encrypted backup** — everything needed to rebuild the monitor elsewhere: targets with their agent tokens (agents reconnect without reinstalling), all settings, notification channel credentials and the push keys. It is encrypted with a passphrase you choose (at least 12 characters; AES-256-GCM with a key derived by scrypt). The sign-in passwords, passkeys and history are not included. Without the passphrase the file cannot be read by anyone, including you.
 
 Importing an encrypted backup asks for the passphrase and whether to **merge** it into this monitor or **replace** this monitor's setup with it.
@@ -126,6 +131,12 @@ Importing an encrypted backup asks for the passphrase and whether to **merge** i
   ```
 
   The installer checks that it can reach the monitor, puts `beldex-agent` in `/usr/local/bin`, runs it as an **unprivileged** `beldex-agent` user under a sandboxed systemd unit, sends a test report, and enables it. A new install against a plain `http://` address is refused unless you add `--allow-http`, because the token would travel unencrypted. It auto-detects `beldex*`, `belnet*` and `*storage-server*` units (including `beldex-node@N` multi-MN templates). Options: `--services "nginx.service"`, `--containers "belnet-exit"` (dockerised exit nodes; this adds the agent user to the `docker` group, which is root-equivalent on that host), `--interval 60` (10–3600). Config lives in `/etc/beldex-agent.json` (see `agent/agent.conf.example.json`); `beldex-agent --print` shows exactly what would be sent.
+
+  Nothing on the server is replaced until the monitor has accepted a test report made with the new agent and settings; a wrong token leaves a working agent as it was. Run the installer again with a new `--token` or `--url` at any time. `--role`, `--services`, `--containers` and `--interval` given again replace those settings; the rest of `/etc/beldex-agent.json` is kept. `--force` starts from a new file and keeps the old one as `/etc/beldex-agent.json.bak`.
+
+  - The token is part of the command you paste, so it is visible in the process list while the installer runs and stays in shell history and sudo's log. Regenerate it on the server's page if that matters.
+  - With `"beldexd_rpc": "auto"` the agent reports every beldexd that answers on 127.0.0.1:19091 (mainnet), 29091 (testnet) or 39091 (devnet). To be alerted when one of several stops, list them: `"beldexd_rpc": ["http://127.0.0.1:19091", "http://127.0.0.1:29091"]`.
+  - The agent's service runs with `ProtectHome=yes`, so a file system mounted under `/home` or `/root` is hidden from it and is not in the disk check. If your chain data is on its own disk there: `systemctl edit beldex-agent`, add `[Service]` and `ProtectHome=read-only`, then restart.
 
   If the agent finds a registered master node on its local beldexd, the server page offers **Track this masternode**.
 
@@ -176,14 +187,16 @@ Extra channels (all optional, test buttons in Settings):
 
 ### How alerting behaves
 
-- A problem must show on **2 consecutive checks** before it alerts (configurable) — one-off network blips don't page you. Chain facts (decommissioned, unlocking) and silence detection alert immediately.
+- Checks run **every 5 minutes** on a new install (Settings → Thresholds → Check interval; an install upgraded from 1.2 keeps its saved interval, which was 60 seconds). Servers with an agent are judged as each report arrives, every minute, whatever the interval. A shorter interval finds chain and website problems sooner and contacts other people's servers more often.
+- A master node's storage and quorumnet ports are tested at most once every 5 minutes, 8 nodes at a time, however short the interval; **Check now** on a node tests it at once.
+- A problem must show on **2 consecutive checks** before it alerts (configurable) — one-off network blips don't page you. With the 5-minute interval that means roughly 5 to 10 minutes after a problem starts; set it to 1 for the next check. Chain facts (decommissioned, unlocking) and silence detection alert at the next check without waiting for a second one.
 - One notification when it starts, one if it **escalates** (warning → critical), one when it **recovers** (optional).
 - Unacknowledged **critical** alerts repeat every 60 min (configurable).
 - More than 5 messages at once (an outage) are combined into **one digest**, worst first, so chat rate limits don't swallow alerts. ntfy, Telegram and webhook deliveries are retried once after network errors, 5xx and rate limits.
 - Time when the monitor itself was down doesn't count as agent silence, so restarting it doesn't raise false "server down" alerts.
 - **Maintenance** (per target, 30 min – 24 h) and **Mute** hold notifications; **Pause all** for 1–24 h; **quiet hours** with "critical still comes through". Anything held is delivered when the hold ends if it is still a problem.
 - An alert counts as notified only once a channel actually delivered it (a subscribed device, a running desktop app, ntfy, Telegram or a webhook), so problems raised before you set up a phone are delivered when you do.
-- `HEARTBEAT_URL` pings a dead-man's switch after every cycle, so you hear about it if the monitor itself dies.
+- `HEARTBEAT_URL` pings a dead-man's switch after every check cycle, so you hear about it if the monitor itself dies. Give the switch a period longer than your check interval (with the default, expect a ping every 5 minutes).
 
 ## Charts, reports and sharing
 
@@ -192,7 +205,7 @@ Extra channels (all optional, test buttons in Settings):
 - **Reports** (7, 30 or 90 days): uptime per day and target, critical incidents, critical time, average recovery time and block rewards received, with CSV downloads for uptime and incidents. Maintenance doesn't count against uptime. Rewards are counted, not summed in BDX.
 - **Daily summary** (Settings → Daily summary): one message a day on every enabled channel, at the time you choose. It is skipped, not sent late, if the monitor was off for more than an hour after that time.
 - **Public status page** at `/status` (off by default): only the names, type, state and 90-day uptime of targets you mark for it. No addresses, keys or alert details.
-- **Read-only access** (Settings → Read-only access): a second password for people who may look but not change anything. RPC addresses, notes, devices and channel settings are hidden from them.
+- **Read-only access** (Settings → Read-only access): a second password for people who may look but not change anything. Passwords inside addresses, the networks' RPC endpoints, notes, devices and channel settings are hidden from them; a daemon target's own address is shown without its password.
 - **Weekly maintenance windows** (a target's Edit form): days, start time and length. Notifications are held during the window.
 - **Tags** to filter the dashboard, and **Select** to change many targets at once: maintenance, mute, tags, status page, delete.
 - **Snooze** an alert for 1 hour to 7 days. It comes back if it is still a problem, or at once if it gets worse.
@@ -229,7 +242,7 @@ What is protected against an attacker who records traffic today and gets a quant
 - **Metrics:** set `METRICS_TOKEN`, then scrape `/metrics` with `Authorization: Bearer <token>`: status and uptime per target, open alerts, chain heights, cycle duration. The bundled Caddy config blocks it from the internet.
 - **Data** in `DATA_DIR`: `config.json` (targets, settings, password hash, push keys; the previous version is kept as `config.json.bak` and used if the file is ever unreadable), `state.json` (alerts, events, last results), `history.json` (7-day history, saved every 5 minutes), `records.json` (90 days of daily uptime and rewards, incidents) and `metrics.json` (chart data, saved every 10 minutes). Everything is also saved on shutdown.
 - **Backup:** `config.json` is the one you need. Without its VAPID keys every device has to enable push again. `docker compose cp monitor:/data ./backup` copies everything; it contains secrets, so store it safely.
-- **Update:** `git pull && docker compose up -d --build`. Data is migrated automatically.
+- **Update:** `sudo ./deploy/update.sh`, or by hand `git pull && docker compose pull caddy && docker compose up -d --build`. Data is migrated automatically.
 - **Disk full:** the monitor keeps running and alerting, raises "cannot save its data", and retries until it can.
 
 ## Configuration
@@ -242,7 +255,7 @@ What is protected against an attacker who records traffic today and gets a quant
 | `DATA_DIR` | `./data` | |
 | `TRUST_PROXY` | `0` | set `1` behind a reverse proxy (client IP for rate limiting) |
 | `VAPID_SUBJECT` | `mailto:admin@localhost` | contact for push services |
-| `HEARTBEAT_URL` | — | dead-man's switch pinged every cycle |
+| `HEARTBEAT_URL` | — | dead-man's switch pinged after every check cycle (every 5 minutes by default) |
 | `TZ` | system (UTC in Docker) | time zone, e.g. `Europe/Berlin`, for quiet hours, daily summary, weekly maintenance and where a day starts in reports |
 | `METRICS_TOKEN` | — | enables Prometheus metrics on `/metrics` with this bearer token |
 | `COOKIE_SECURE` | on when `PUBLIC_URL` is https | force the `Secure` flag on the session cookie |

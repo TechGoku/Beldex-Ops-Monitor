@@ -41,7 +41,8 @@ DEFAULTS = {
     "extra_services": [],      # added to auto-detected units
     "containers": [],          # docker container names
     "disks": "auto",           # "auto" or a list of mount points
-    "beldexd_rpc": "auto",     # "auto", [] or a list of http://127.0.0.1:19091 style URLs
+    "beldexd_rpc": "auto",     # "auto" (every local daemon on 19091 / 29091 / 39091), [] or a list of
+                               # http://127.0.0.1:19091 style URLs
     "belnet": "auto",          # "auto", null, or {"dns": "127.3.2.1", "iface": "exit0", "exit": true}
     "http_checks": [],         # [{"name": "explorer", "url": "http://127.0.0.1:8000/"}]
     "tls_verify": True,
@@ -54,6 +55,8 @@ ROLE_UNIT_RE = {
     "explorer": re.compile(r"^(uwsgi|uwsgi-emperor|nginx|caddy|apache2)\.service$"),
 }
 REAL_FS = {"ext2", "ext3", "ext4", "xfs", "btrfs", "zfs", "f2fs", "jfs", "reiserfs", "bcachefs"}
+# RPC ports of beldexd on mainnet, testnet and devnet (cryptonote_config.h).
+RPC_PORTS = (19091, 29091, 39091)
 
 RUNNING = True
 
@@ -102,9 +105,10 @@ def as_list(value):
 
 
 def get_interval(cfg):
+    # 10 seconds to one day, the range the monitor accepts. OverflowError: "interval": 1e400.
     try:
-        return max(10, int(cfg.get("interval", 60)))
-    except (TypeError, ValueError):
+        return min(86400, max(10, int(cfg.get("interval", 60))))
+    except (TypeError, ValueError, OverflowError):
         return 60
 
 
@@ -331,36 +335,41 @@ def port_open(host, port, timeout=1.0):
         return False
 
 
+def daemon_report(url):
+    entry = {"rpc": url, "ok": False}
+    try:
+        info = rpc(url, "get_info")
+        entry["info"] = {k: info.get(k) for k in INFO_FIELDS if k in info}
+        entry["ok"] = True
+        if info.get("master_node"):
+            try:
+                st = rpc(url, "get_master_node_status").get("master_node_state") or {}
+                entry["mn"] = {
+                    "pubkey": st.get("master_node_pubkey"),
+                    "active": st.get("active"),
+                    "funded": st.get("funded"),
+                    "registered": "registration_height" in st,
+                }
+            except Exception as e:  # restricted RPC or not registered
+                entry["mn"] = {"error": str(e)[:200]}
+    except Exception as e:
+        entry["error"] = str(e)[:300]
+    return entry
+
+
 def beldexd(cfg):
     spec = cfg.get("beldexd_rpc", "auto")
-    if spec == "auto":
-        if cfg.get("role") in ("masternode", "explorer") or port_open("127.0.0.1", 19091):
-            urls = ["http://127.0.0.1:19091"]
-        else:
-            urls = []
-    else:
-        urls = [u for u in as_list(spec) if isinstance(u, str) and u.strip()]
-    out = []
-    for url in urls:
-        entry = {"rpc": url, "ok": False}
-        try:
-            info = rpc(url, "get_info")
-            entry["info"] = {k: info.get(k) for k in INFO_FIELDS if k in info}
-            entry["ok"] = True
-            if info.get("master_node"):
-                try:
-                    st = rpc(url, "get_master_node_status").get("master_node_state") or {}
-                    entry["mn"] = {
-                        "pubkey": st.get("master_node_pubkey"),
-                        "active": st.get("active"),
-                        "funded": st.get("funded"),
-                        "registered": "registration_height" in st,
-                    }
-                except Exception as e:  # restricted RPC or not registered
-                    entry["mn"] = {"error": str(e)[:200]}
-        except Exception as e:
-            entry["error"] = str(e)[:300]
-        out.append(entry)
+    if spec != "auto":
+        return [daemon_report(u) for u in as_list(spec) if isinstance(u, str) and u.strip()]
+    # "auto": every local daemon that listens on a standard RPC port. A host may run testnet or
+    # devnet instead of mainnet, or next to it; the monitor judges each by the network it reports.
+    mainnet = "http://127.0.0.1:%d" % RPC_PORTS[0]
+    out = [daemon_report("http://127.0.0.1:%d" % port) for port in RPC_PORTS if port_open("127.0.0.1", port)]
+    # A port that is open but does not answer like beldexd is only reported for mainnet (as it
+    # always was): on the two other ports it may be a different program.
+    out = [e for e in out if e["ok"] or e["rpc"] == mainnet]
+    if not out and cfg.get("role") in ("masternode", "explorer"):
+        out.append(daemon_report(mainnet))  # these roles need a daemon: say that none answers
     return out
 
 

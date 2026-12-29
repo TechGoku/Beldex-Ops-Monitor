@@ -2,7 +2,7 @@
    and backup / restore. */
 import {
   el, put, badge, glyph, icon, toast, act, copy, confirmSheet, openSheet, uid,
-  num, ago, short, when, txt, arr, plural,
+  num, ago, short, when, txt, arr, plural, own,
 } from './ui.js';
 import { ring } from './charts.js';
 import { NETWORKS, HAS_NETWORK, parseImport, keyOf, CSV_TEMPLATE, encryptedBackup } from './importer.js';
@@ -398,9 +398,9 @@ export function importView() {
       el('div', { class: 'table-wrap' }, el('table', { class: 'list' },
         el('thead', {}, el('tr', {}, el('th', {}, 'Type'), el('th', {}, 'Name'), el('th', {}, 'Network'), el('th', {}, 'Key / address'), el('th', {}, 'Result'))),
         el('tbody', {}, items.slice(0, 300).map(({ it, state }) => el('tr', {},
-          el('td', {}, it._error ? '—' : TYPE_LABEL[it.type] || it.type, it.role ? ` (${ROLE_LABEL[it.role] || it.role})` : ''),
-          el('td', {}, it.name || ''),
-          el('td', {}, it.network ? NET_LABEL[it.network] || it.network : ''),
+          el('td', {}, it._error ? '—' : own(TYPE_LABEL, it.type, txt(it.type, '?')), it.role ? ` (${own(ROLE_LABEL, it.role, txt(it.role, '?'))})` : ''),
+          el('td', {}, txt(it.name, '')),
+          el('td', {}, it.network ? own(NET_LABEL, it.network, txt(it.network, '?')) : ''),
           el('td', {}, el('code', {}, it._error ? it._line || '' : it.pubkey ? short(it.pubkey, 10, 8) : it.url || (it.host ? `${it.host}:${it.port}` : ''))),
           el('td', {}, state === 'new' ? badge('ok', 'New') : state === 'error' ? badge('warn', it._error) : el('span', { class: 'muted small' }, state === 'exists' ? 'already monitored' : 'duplicate'))))))),
       items.length > 300 ? el('p', { class: 'hint' }, `Showing the first 300 of ${items.length}.`) : null,
@@ -502,7 +502,7 @@ export function backupSheet() {
     title: 'Full encrypted backup',
     message: 'Contains your targets and agent tokens, all settings, notification channel credentials and push keys. It does not contain the sign-in passwords or the history.',
     dismiss: false,
-    build(box, finish) {
+    build(box, finish, isOpen) {
       const p1 = el('input', { type: 'password', autocomplete: 'new-password', minlength: 12, maxlength: 256, required: true, autofocus: true });
       const p2 = el('input', { type: 'password', autocomplete: 'new-password', maxlength: 256, required: true });
       const bar = el('span', { style: { width: '0%' } }); // a block element is full width until told otherwise
@@ -525,6 +525,7 @@ export function backupSheet() {
           busy(true);
           try {
             const envelope = await api('/api/export', { method: 'POST', body: { passphrase: p1.value } });
+            if (!isOpen()) return; // the app locked or signed out meanwhile: no file is handed out
             if (!envelope || envelope.encrypted !== true) throw new Error('This monitor could not create an encrypted backup');
             download(`beldex-ops-monitor-backup-${String(envelope.exportedAt || '').slice(0, 10) || today()}.json`, JSON.stringify(envelope, null, 2));
             remember('backupSavedAt', String(Date.now()));

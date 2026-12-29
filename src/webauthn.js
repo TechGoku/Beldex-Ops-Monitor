@@ -369,6 +369,56 @@ export function verifyAuthentication({ response, expectedChallenge, expectedOrig
   return { signCount: a.signCount, userVerified: a.userVerified, backedUp: a.backedUp };
 }
 
+/**
+ * Challenges for sign-in, which anyone may ask for and as often as they like: nothing is
+ * kept when one is issued, so asking cannot push somebody else's out. The token carries
+ * the challenge and when it expires, under a MAC only this server can make. What is
+ * remembered are the tokens that were presented (until they expire), so each works once.
+ *
+ * take() answers { challenge } for a token of ours that is in time and unused, and otherwise
+ * { reason }: 'unknown' (not ours, or changed), 'expired', 'used', or 'busy' when more
+ * tokens were presented within their lifetime than are remembered. A token is spent by
+ * being presented, whether or not the sign-in then succeeds.
+ */
+export class SignedChallenges {
+  constructor({ ttlMs = 300000, maxUsed = 20000, now = Date.now, key = crypto.randomBytes(32) } = {}) {
+    this.ttlMs = ttlMs;
+    this.maxUsed = Math.max(1, maxUsed);
+    this.now = now;
+    this.key = key;
+    this.used = new Map(); // MAC of a presented token -> its expiry
+  }
+
+  mac(exp, challenge) {
+    return crypto.createHmac('sha256', this.key).update(`passkey sign-in\n${exp}\n${challenge}`).digest('base64url');
+  }
+
+  issue(challenge) {
+    const exp = String(this.now() + this.ttlMs);
+    return `${exp}.${challenge}.${this.mac(exp, challenge)}`;
+  }
+
+  take(token) {
+    const parts = typeof token === 'string' && token.length <= 512 ? token.split('.') : [];
+    if (parts.length !== 3 || !/^\d{1,16}$/.test(parts[0]) || !parts[1]) return { reason: 'unknown' };
+    const [exp, challenge, mac] = parts;
+    const given = Buffer.from(mac);
+    const want = Buffer.from(this.mac(exp, challenge));
+    if (!equal(given, want)) return { reason: 'unknown' };
+    const now = this.now();
+    if (!(Number(exp) > now)) return { reason: 'expired' };
+    if (this.used.has(mac)) return { reason: 'used' };
+    for (const [m, e] of this.used) { // oldest first: usually nothing, or a few that ran out
+      if (e > now) break;
+      this.used.delete(m);
+    }
+    if (this.used.size >= this.maxUsed) for (const [m, e] of this.used) if (e <= now) this.used.delete(m);
+    if (this.used.size >= this.maxUsed) return { reason: 'busy' }; // forgetting a used token would let it work again
+    this.used.set(mac, Number(exp));
+    return { challenge };
+  }
+}
+
 /** Pending challenges, server side: single use, expiring, bounded. */
 export class ChallengeStore {
   constructor({ ttlMs = 300000, max = 200, now = Date.now } = {}) {

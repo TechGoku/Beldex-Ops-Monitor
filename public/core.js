@@ -82,6 +82,12 @@ export const signedIn = (s = S.session) => !!(s.authed || s.authenticated);
 
 /** False for read-only sessions; the server enforces it, this only hides the controls. */
 export const isAdmin = () => S.data?.role !== 'viewer';
+/**
+ * True when the monitor runs inside the desktop app: it listens on this computer only, so
+ * nothing outside it (a phone, Slack, a visitor of the status page) can open a page of it.
+ */
+export const localOnly = () => S.data?.standalone === true;
+export const LOCAL_ONLY = 'This monitor runs inside the desktop app and can only be reached from this computer';
 
 export const getTheme = () => (window.bdxTheme ? window.bdxTheme.get() : 'auto');
 export function setTheme(t) { if (window.bdxTheme) window.bdxTheme.set(t); }
@@ -101,6 +107,17 @@ function mergeState(d) {
 
 let refreshing = null;
 let refreshAgain = false;
+// The one pending retry after a failed refresh. Every failure used to start a timer of its
+// own that renewed itself, so the requests to a monitor that was down grew without bound.
+let retryTimer = null;
+function retryLater() {
+  clearTimeout(retryTimer);
+  retryTimer = setTimeout(() => {
+    retryTimer = null;
+    if ((S.authed || S.loadError) && S.failures) refresh();
+  }, Math.min(60000, 5000 * S.failures));
+}
+function noRetry() { clearTimeout(retryTimer); retryTimer = null; }
 /** Concurrent calls share one request; a call during it triggers one more afterwards. */
 export function refresh() {
   // Locked: nothing is fetched. The desktop app keeps its tray status and alerts current.
@@ -120,11 +137,13 @@ async function refreshOnce() {
     S.failures = 0;
     S.loadError = null;
     S.lastOk = Date.now();
+    noRetry();
     render();
     if (desktop) desktop.status(overallSummary());
   } catch (e) {
     if (e instanceof AuthError) {
       S.authed = false; S.data = null; S.cursor = '';
+      noRetry();
       render();
       if (desktop) desktop.status({ worst: 'unknown', problem: 'Signed out — open the dashboard to sign in' });
       return;
@@ -137,7 +156,7 @@ async function refreshOnce() {
       desktop.status({ worst: 'unknown', problem: 'Cannot reach the monitor' });
       if (S.failures === 4) desktop.notify({ title: '🔴 Monitor unreachable', body: `No connection to ${location.host} — alerts cannot reach this computer.`, severity: 'crit', url: '#/' });
     }
-    setTimeout(() => { if ((S.authed || S.loadError) && S.failures) refresh(); }, Math.min(60000, 5000 * S.failures));
+    retryLater();
   }
 }
 
@@ -154,7 +173,9 @@ export function connectStream() {
   S.es.addEventListener('update', scheduleRefresh);
   if (desktop) S.es.addEventListener('notify', (e) => { try { desktop.notify(JSON.parse(e.data)); } catch { /* ignore */ } });
   S.es.onerror = () => {
-    scheduleRefresh(); // notices a lost connection or an ended session right away
+    // Notices a lost connection or an ended session right away. While a retry is already
+    // waiting, that retry is the next attempt: the stream fails again every few seconds.
+    if (!retryTimer) scheduleRefresh();
     // EventSource retries dropped connections, but gives up for good on an HTTP error
     // (e.g. 502 from the proxy while the monitor restarts).
     if (S.es?.readyState !== EventSource.CLOSED) return;
@@ -164,16 +185,19 @@ export function connectStream() {
 }
 export function closeStream() { if (S.es) { S.es.close(); S.es = null; } }
 
-// Fallback poll (also catches session expiry).
-setInterval(() => { if (S.authed && (desktop || document.visibilityState === 'visible')) refresh(); }, 60000);
+// Fallback poll (also catches session expiry). Not while a retry after a failure is waiting.
+setInterval(() => { if (S.authed && !retryTimer && (desktop || document.visibilityState === 'visible')) refresh(); }, 60000);
+/** Back in front after a long while with the app lock on: cover everything before anything is fetched. */
+export function relockIfAway() {
+  if (!S.lockCheck?.()) return false;
+  S.locked = true;
+  if (!desktop) closeStream();
+  render();
+  return true;
+}
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState !== 'visible') return;
-  // Back in the foreground after a long while with the app lock on: cover everything first.
-  if (S.lockCheck?.()) {
-    S.locked = true;
-    if (!desktop) closeStream();
-    render();
-  }
+  relockIfAway();
   if (S.authed) refresh();
 });
 
@@ -230,9 +254,27 @@ export async function testChannel(channel) {
     toast(`${CHANNEL_NAME[channel] || channel}: ${res}`, /^(error|skipped|not sent)/i.test(res) ? 'error' : 'ok');
   } catch (e) { toast(e.message, 'error'); }
 }
+/**
+ * Before signing out: this browser stops receiving alert texts. Best effort and never in the
+ * way — the monitor forgets the device while the session can still ask for that, and the
+ * browser's own subscription is dropped even when the monitor could not be told.
+ */
+export async function forgetPush() {
+  try {
+    const sub = await currentSubscription();
+    if (!sub) return;
+    const signal = AbortSignal.timeout ? AbortSignal.timeout(5000) : undefined;
+    await api('/api/push/unsubscribe', { method: 'POST', body: { endpoint: sub.endpoint }, signal }).catch(() => {});
+    await sub.unsubscribe();
+    S.push = 'off';
+  } catch { /* signing out matters more */ }
+}
+
 export async function signOut() {
+  await Promise.race([forgetPush(), new Promise((r) => { setTimeout(r, 6000); })]);
   try { await api('/api/logout', { method: 'POST' }); } catch { /* the session is gone either way */ }
   S.authed = false; S.data = null; S.cursor = '';
+  noRetry();
   render();
 }
 

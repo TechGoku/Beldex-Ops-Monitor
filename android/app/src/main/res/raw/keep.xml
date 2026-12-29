@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Resources the release build would remove as unused because nothing refers to them by id.
+     android-browser-helper looks this one up by name: the hint to update a Chrome too old to
+     show the dashboard as an app (ChromeUpdatePrompt). Without it that hint is silently missing. -->
+<resources xmlns:tools="http://schemas.android.com/tools"
+    tools:keep="@string/update_chrome_toast" />

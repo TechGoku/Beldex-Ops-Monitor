@@ -1,7 +1,9 @@
 import crypto from 'node:crypto';
+import dns from 'node:dns';
 import fs from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
+import net from 'node:net';
 
 export const VERSION = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 
@@ -71,7 +73,69 @@ export function atomicToBdx(v) {
  * shown, logged, stored in an alert or sent in a notification.
  */
 export function redactUrl(s) {
-  return String(s ?? '').replace(/(\b[a-z][a-z0-9+.-]*:\/\/)[^\s/?#]*@/gi, '$1');
+  // Found from each "://" (one pass over the text, whatever it contains): up to the last "@"
+  // of the address part, when what stands before the "://" can be a scheme.
+  return String(s ?? '').replace(/:\/\/[^\s/?#]*@/g, (m, at, all) => (/[a-z0-9+.-]/i.test(all[at - 1] || '') ? '://' : m));
+}
+
+function ipv4ToInt(ip) {
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ip);
+  if (!m) return null;
+  const p = m.slice(1).map(Number);
+  return p.some((x) => x > 255) ? null : ((p[0] << 24) | (p[1] << 16) | (p[2] << 8) | p[3]) >>> 0;
+}
+
+// Not reachable from the internet: "this network", private, carrier-grade NAT, loopback, link-local.
+const PRIVATE_V4 = [['0.0.0.0', 8], ['10.0.0.0', 8], ['100.64.0.0', 10], ['127.0.0.0', 8], ['169.254.0.0', 16], ['172.16.0.0', 12], ['192.168.0.0', 16]]
+  .map(([base, bits]) => [ipv4ToInt(base), bits === 32 ? 0xffffffff : (~(0xffffffff >>> bits)) >>> 0]);
+const privateV4 = (n) => n == null || PRIVATE_V4.some(([base, mask]) => ((n & mask) >>> 0) === base);
+
+/** The 16 bytes of an IPv6 address (any spelling, with or without a zone), or null. */
+function ipv6ToBytes(text) {
+  let s = text.split('%')[0];
+  if (net.isIP(s) !== 6) return null;
+  const last = s.lastIndexOf(':');
+  if (s.includes('.', last)) { // ends in a dotted IPv4 address: the same four bytes as two groups
+    const v4 = ipv4ToInt(s.slice(last + 1));
+    if (v4 == null) return null;
+    s = `${s.slice(0, last + 1)}${(v4 >>> 16).toString(16)}:${(v4 & 0xffff).toString(16)}`;
+  }
+  const [head, tail] = s.split('::');
+  const a = head ? head.split(':') : [];
+  const b = tail ? tail.split(':') : [];
+  const groups = tail === undefined ? a : [...a, ...Array(Math.max(0, 8 - a.length - b.length)).fill('0'), ...b];
+  if (groups.length !== 8) return null;
+  const out = new Uint8Array(16);
+  groups.forEach((g, i) => { const n = Number.parseInt(g, 16); out[i * 2] = n >> 8; out[i * 2 + 1] = n & 255; });
+  return out;
+}
+
+/**
+ * True for an IP address that is not on the public internet: loopback, private (RFC 1918,
+ * IPv6 unique-local and site-local), link-local, carrier-grade NAT and the unspecified
+ * address. IPv6 addresses that only wrap an IPv4 address (IPv4-mapped "::ffff:10.0.0.1",
+ * IPv4-compatible, NAT64) are judged by that address. Anything that is not an IP address
+ * at all counts as private: it cannot be shown to be public.
+ */
+export function isPrivateAddress(address) {
+  const ip = String(address ?? '').replace(/^\[|\]$/g, '');
+  if (net.isIP(ip) === 4) return privateV4(ipv4ToInt(ip));
+  const b = ipv6ToBytes(ip);
+  if (!b) return true;
+  const zero = (from, to) => b.subarray(from, to).every((x) => x === 0);
+  const v4 = ((b[12] << 24) | (b[13] << 16) | (b[14] << 8) | b[15]) >>> 0;
+  if (zero(0, 15) && b[15] <= 1) return true; // "::" and "::1"
+  if (zero(0, 10) && b[10] === 0xff && b[11] === 0xff) return privateV4(v4); // ::ffff:a.b.c.d
+  if (zero(0, 12)) return privateV4(v4); // ::a.b.c.d
+  if (b[0] === 0 && b[1] === 0x64 && b[2] === 0xff && b[3] === 0x9b && zero(4, 12)) return privateV4(v4); // 64:ff9b::a.b.c.d
+  if ((b[0] & 0xfe) === 0xfc) return true; // fc00::/7
+  return b[0] === 0xfe && (b[1] & 0x80) === 0x80; // fe80::/10 and fec0::/10
+}
+
+/** The host of a URL when it is written as an IP address (in any notation a URL allows), else null. */
+function ipLiteral(url) {
+  const host = new URL(url).hostname.replace(/^\[|\]$/g, '');
+  return net.isIP(host) ? host : null;
 }
 
 /** One request, no redirects. Resolves { status, headers, body, ms, cert }. */
@@ -82,6 +146,7 @@ function requestOnce(url, {
   timeoutMs = 10000,
   maxBytes = 8 * 1024 * 1024,
   insecure = false,
+  lookup = null,
 } = {}) {
   return new Promise((resolve, reject) => {
     let u;
@@ -97,6 +162,10 @@ function requestOnce(url, {
     if (lib === https) {
       opts.rejectUnauthorized = !insecure;
       opts.agent = false; // fresh socket so we always see the certificate
+    }
+    if (lookup) {
+      opts.lookup = lookup;
+      opts.agent = false; // a kept-alive socket would skip the lookup, and with it the check it makes
     }
     if (body != null) {
       opts.headers['content-length'] = Buffer.byteLength(body);
@@ -144,6 +213,27 @@ function redirectError(message) {
 }
 
 /**
+ * dns.lookup for one hop of a redirect chain. The hop a request starts with tells what kind
+ * of target it is; a later hop is refused when it would take a public target to a private
+ * address. Every address a name resolves to is looked at, because the connection may be
+ * made to any of them, and the answer checked here is the one the connection uses.
+ */
+function hopLookup(state, hop, where, { lookup, isPrivate }) {
+  return (hostname, options, callback) => {
+    const cb = typeof options === 'function' ? options : callback;
+    const o = typeof options === 'function' || !options ? {} : options;
+    lookup(hostname, { ...o, all: true }, (err, found, family) => {
+      if (err) return cb(err);
+      const list = Array.isArray(found) ? found : [{ address: found, family }];
+      if (!list.length) return cb(Object.assign(new Error(`getaddrinfo ENOTFOUND ${hostname}`), { code: 'ENOTFOUND' }));
+      if (hop === 0) state.privateTarget = list.every((a) => isPrivate(a.address, hostname));
+      else if (!state.privateTarget && list.some((a) => isPrivate(a.address, hostname))) return cb(redirectError(`Redirects to a private address: ${where}`));
+      return o.all ? cb(null, list) : cb(null, list[0].address, list[0].family);
+    });
+  };
+}
+
+/**
  * Small HTTP(S) client with hard timeout, body cap and TLS certificate capture.
  * Returns { status, headers, body, ms, cert, url, redirects } or throws on network
  * error/timeout.
@@ -152,8 +242,13 @@ function redirectError(message) {
  * requests. `timeoutMs` then covers the whole chain, `ms` is the sum of all hops, and
  * `cert`, `status` and `body` are those of the last one. A loop or a longer chain throws
  * an error with `redirect: true`.
+ *
+ * So does a redirect into a private address (see isPrivateAddress) when the address the
+ * request started with is a public one: a site on the internet must not be able to send
+ * the monitor to the machines around it. A target that is itself private may redirect
+ * wherever it likes. `lookup` and `isPrivate` replace DNS and that rule (tests).
  */
-export async function httpRequest(url, { maxRedirects = 0, ...opts } = {}) {
+export async function httpRequest(url, { maxRedirects = 0, lookup = dns.lookup, isPrivate = isPrivateAddress, ...opts } = {}) {
   const follow = maxRedirects > 0 && ['GET', 'HEAD'].includes(opts.method || 'GET');
   if (!follow) {
     const res = await requestOnce(url, opts);
@@ -166,11 +261,15 @@ export async function httpRequest(url, { maxRedirects = 0, ...opts } = {}) {
   let current = String(url);
   try { current = new URL(url).href; } catch { /* reported by the request below */ }
   let ms = 0;
+  // Names are judged when they are resolved (hopLookup); an address written out is judged here.
+  const state = { privateTarget: false };
+  try { const ip = ipLiteral(current); if (ip) state.privateTarget = isPrivate(ip, ip); } catch { /* not a URL */ }
   for (let hops = 0; ; hops++) {
     seen.add(current);
     let res;
     try {
-      res = await requestOnce(current, { ...opts, headers, timeoutMs: Math.max(1, deadline - Date.now()) });
+      const guard = hopLookup(state, hops, redactUrl(current).slice(0, 200), { lookup, isPrivate });
+      res = await requestOnce(current, { ...opts, headers, timeoutMs: Math.max(1, deadline - Date.now()), lookup: guard });
     } catch (e) {
       if (hops && /^Timed out/.test(e.message)) throw new Error(`Timed out after ${timeoutMs}ms (following ${hops} redirect${hops > 1 ? 's' : ''})`);
       throw e;
@@ -184,6 +283,8 @@ export async function httpRequest(url, { maxRedirects = 0, ...opts } = {}) {
     next.hash = '';
     if (seen.has(next.href)) throw redirectError(`Redirect loop: ${redactUrl(current)} → ${redactUrl(next.href)}`);
     if (hops >= maxRedirects) throw redirectError(`Too many redirects (more than ${maxRedirects}), last to ${redactUrl(next.href)}`);
+    const ip = ipLiteral(next.href);
+    if (ip && !state.privateTarget && isPrivate(ip, ip)) throw redirectError(`Redirects to a private address: ${redactUrl(next.href).slice(0, 200)}`);
     // Credentials are for the site they were given for, not for wherever it points.
     const from = new URL(current);
     if (next.origin !== from.origin) {

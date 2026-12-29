@@ -16,6 +16,7 @@ const SLACK_HINT = {
   is_archived: 'the channel is archived',
 };
 const SLACK_MAX_AGE_SEC = 300;
+const SLACK_SEEN_MAX = 5000; // signed requests remembered for those five minutes
 
 export function inQuietHours(qh, date = new Date()) {
   if (!qh || !qh.enabled) return false;
@@ -409,6 +410,7 @@ export class SlackCommands {
     this.n = notifier;
     this.h = handlers;
     this.log = log;
+    this.seen = new Map(); // signature -> when its timestamp stops being accepted
   }
 
   get config() {
@@ -421,8 +423,21 @@ export class SlackCommands {
     return !!(c.enabled && c.commands && c.signingSecret);
   }
 
+  /**
+   * True for a request Slack signed that has not been seen before. The signature covers the
+   * timestamp and the body, and Slack puts a fresh trigger id into every request, so two
+   * real requests never share one; a second arrival of the same signature is a copy of a
+   * captured request ("pause", "ack") being sent again inside the five minutes it is valid.
+   */
   verify(headers, rawBody, now = Date.now()) {
-    return verifySlackSignature(this.config.signingSecret, headers['x-slack-request-timestamp'], rawBody, headers['x-slack-signature'], now);
+    const ts = headers['x-slack-request-timestamp'];
+    const sig = headers['x-slack-signature'];
+    if (!verifySlackSignature(this.config.signingSecret, ts, rawBody, sig, now)) return false;
+    for (const [s, until] of this.seen) if (until <= now) this.seen.delete(s);
+    // Only Slack can add to this list, so it is full only if something is badly wrong: refuse rather than forget.
+    if (this.seen.has(sig) || this.seen.size >= SLACK_SEEN_MAX) return false;
+    this.seen.set(sig, (Number(ts) + SLACK_MAX_AGE_SEC) * 1000 + 1000);
+    return true;
   }
 
   refusal() {

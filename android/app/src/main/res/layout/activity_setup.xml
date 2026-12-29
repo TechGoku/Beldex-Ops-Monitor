@@ -118,6 +118,29 @@
                 android:layout_marginTop="16dp"
                 android:text="@string/setup_connect" />
 
+            <!-- Shown after a failed check, for the address that was checked. -->
+            <Button
+                android:id="@+id/setup_use_anyway"
+                style="@style/Widget.OpsMonitor.TextButton"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:text="@string/setup_use_anyway"
+                android:visibility="gone" />
+
+            <TextView
+                android:id="@+id/setup_use_anyway_hint"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="center"
+                android:lineSpacingMultiplier="1.15"
+                android:paddingStart="6dp"
+                android:paddingEnd="6dp"
+                android:text="@string/setup_use_anyway_hint"
+                android:textColor="@color/text_muted"
+                android:textSize="13sp"
+                android:visibility="gone" />
+
             <Button
                 android:id="@+id/setup_keep"
                 style="@style/Widget.OpsMonitor.TextButton"

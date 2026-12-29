@@ -1,9 +1,11 @@
 import http from 'node:http';
 import fs from 'node:fs';
+import net from 'node:net';
 import path from 'node:path';
+import { pipeline } from 'node:stream';
 import { pathToFileURL } from 'node:url';
 import { config, androidPackageName, androidFingerprints } from './config.js';
-import { Store, NETWORKS } from './store.js';
+import { Store, NETWORKS, DEFAULT_CHECK_SEC } from './store.js';
 import { Auth, COOKIE, parseCookies } from './auth.js';
 import { Engine, SYSTEM_ID } from './engine.js';
 import { Notifier, TelegramCommands, SlackCommands } from './notify/index.js';
@@ -14,7 +16,7 @@ import { renderMetrics } from './metrics.js';
 import { VERSION, uid, randomToken, sha256, safeEqual, clampInt, errMsg, safeDecode, maintenanceEnd, redactUrl } from './util.js';
 import { buildReport, metricSeries, publicStatus, reportCsv } from './records.js';
 import { encryptBackup, decryptBackup, BackupError } from './backup.js';
-import { ChallengeStore, registrationOptions, verifyRegistration, authenticationOptions, verifyAuthentication } from './webauthn.js';
+import { ChallengeStore, SignedChallenges, registrationOptions, verifyRegistration, authenticationOptions, verifyAuthentication } from './webauthn.js';
 
 const NETWORK_TYPES = new Set(['masternode', 'daemon', 'explorer']);
 const EXPORT_FIELDS = ['type', 'name', 'network', 'pubkey', 'url', 'host', 'port', 'role', 'notes', 'probePorts', 'expectStatus', 'contains', 'heightRegex', 'insecure', 'muted', 'tags', 'public', 'schedule'];
@@ -140,13 +142,17 @@ function cleanTarget(input, existing = null) {
   return t;
 }
 
-/** Natural identity of a target, used to skip duplicates. */
+/**
+ * Natural identity of a target, used to skip duplicates. An address is the same target with
+ * and without credentials: a plain export leaves them out, and importing it into the monitor
+ * it came from must not add everything a second time.
+ */
 export function targetKey(t) {
   switch (t.type) {
     case 'masternode': return `mn:${t.network || 'mainnet'}:${t.pubkey}`;
     case 'daemon':
     case 'explorer':
-    case 'http': return `${t.type}:${t.network || ''}:${String(t.url).toLowerCase()}`;
+    case 'http': return `${t.type}:${t.network || ''}:${redactUrl(t.url).toLowerCase()}`;
     case 'tcp': return `tcp:${String(t.host).toLowerCase()}:${t.port}`;
     default: return `${t.type}:${String(t.name).toLowerCase()}`;
   }
@@ -187,7 +193,9 @@ function cleanSettings(input, current) {
   if (input.thresholds) {
     out.thresholds = {};
     for (const k of Object.keys(current.thresholds)) {
-      if (input.thresholds[k] != null) out.thresholds[k] = num(input.thresholds[k], 0, 1e6, k);
+      if (input.thresholds[k] == null) continue;
+      // Minutes between port tests of one master node: never "all the time", at most a day.
+      out.thresholds[k] = k === 'portProbeMin' ? num(input.thresholds[k], 1, 1440, k) : num(input.thresholds[k], 0, 1e6, k);
     }
   }
   if (input.statusPage) {
@@ -280,16 +288,23 @@ function exportDoc(store) {
     app: 'beldex-ops-monitor',
     format: 1,
     exportedAt: new Date().toISOString(),
-    targets: store.targets.map((t) => Object.fromEntries(EXPORT_FIELDS.filter((k) => t[k] !== undefined && t[k] !== null && t[k] !== '').map((k) => [k, t[k]]))),
+    // A plain file, made to be read, edited and passed on: addresses go into it without their
+    // user:password. (The encrypted backup is the file that keeps them.)
+    targets: store.targets.map((t) => Object.fromEntries(EXPORT_FIELDS.filter((k) => t[k] !== undefined && t[k] !== null && t[k] !== '').map((k) => [k, k === 'url' ? redactUrl(t[k]) : t[k]]))),
     // Non-secret settings only: channel credentials and topics stay on this server.
     settings: {
-      networks: s.networks,
+      networks: Object.fromEntries(Object.entries(s.networks).map(([name, v]) => [name, {
+        ...v, rpcEndpoints: [...new Set((v.rpcEndpoints || []).map(redactUrl))], explorerUrl: redactUrl(v.explorerUrl),
+      }])),
       intervals: s.intervals,
       thresholds: s.thresholds,
       notify: { minSeverity: n.minSeverity, notifyRecovery: n.notifyRecovery, notifyRewards: n.notifyRewards, quietHours: n.quietHours },
     },
   };
 }
+
+/** A target's optional fields as they are when never set: what "replace" puts back where a backup has no value. */
+const UNSET = { notes: '', muted: false, public: false, tags: [], schedule: null, probePorts: true, expectStatus: null, contains: '', heightRegex: '', insecure: false };
 
 const SECRET_FIELDS = [['ntfy', 'token'], ['telegram', 'botToken'], ['slack', 'botToken'], ['slack', 'signingSecret'], ['webhook', 'url']];
 
@@ -368,10 +383,11 @@ export function createApp(opts = {}) {
   const auth = new Auth(store, { adminPassword: cfg.adminPassword, cookieSecure: cfg.cookieSecure, log });
   // Digital Asset Links: lets the Android app prove it belongs to this site. Off without a fingerprint.
   const android = { package: androidPackageName(cfg.androidPackage, log), fingerprints: androidFingerprints(cfg.androidCertSha256, log) };
-  // Pending passkey ceremonies: single use, five minutes. Sign-in is open to anyone, so it has its
-  // own store: a flood of anonymous requests cannot push out an admin's registration in progress.
+  // Pending passkey ceremonies: single use, five minutes. Registering is for a signed-in admin
+  // and keeps its challenges here. Sign-in is open to anyone, so nothing is kept for it until a
+  // token comes back: asking for challenges, however often, cannot push out anybody's sign-in.
   const challenges = new ChallengeStore();
-  const loginChallenges = new ChallengeStore();
+  const loginChallenges = new SignedChallenges();
   const sseClients = new Set();
   const notifyClients = new Set(); // desktop app / dashboards that show alerts from the stream
   const pairCodes = new Map(); // one-time phone pairing codes -> expiry
@@ -388,9 +404,22 @@ export function createApp(opts = {}) {
   const deltas = { admin: new StateDelta(), viewer: new StateDelta() };
   let updateTimer = null;
   let stopping = null;
+  /**
+   * End a live stream for good: out of both lists first, then destroyed. Not res.end(): a
+   * response that is ended while its client has stopped reading keeps its unsent data and
+   * stays unfinished, and the next write to it is an 'error' event, which with nobody
+   * listening took the whole process down.
+   */
+  const endStream = (res) => {
+    sseClients.delete(res);
+    notifyClients.delete(res);
+    clearInterval(res.ping);
+    res.destroy();
+  };
   // A client that stopped reading must not pile up data in memory.
   const push = (res, text) => {
-    if (res.writableLength > 1024 * 1024) res.destroy();
+    if (res.writableEnded || res.destroyed) return;
+    if (res.writableLength > 1024 * 1024) endStream(res);
     else res.write(text);
   };
   // At most one update per 250 ms; not reset by later changes, so it cannot starve.
@@ -459,7 +488,7 @@ export function createApp(opts = {}) {
 
   /** End live streams whose session is no longer valid, at once rather than at their next ping. */
   function dropStaleStreams() {
-    for (const res of sseClients) if (!auth.verify(res.session)) res.end();
+    for (const res of [...sseClients]) if (!auth.verify(res.session)) endStream(res);
   }
 
   /**
@@ -467,18 +496,24 @@ export function createApp(opts = {}) {
    * null when that cannot be known. It comes from PUBLIC_URL. A browser binds a passkey to
    * the site it is on and signs that site's address, so taking the address from request
    * headers would let anyone who can send a request choose it. The one exception is
-   * "localhost", which every browser resolves to the machine it runs on.
+   * "localhost", which every browser resolves to the machine it runs on, and there only
+   * the port this server listens on: every other port of that machine is another site,
+   * and a passkey for "localhost" answers to all of them.
    */
   function relyingParty(req) {
     if (cfg.publicUrl) {
       try {
         const u = new URL(cfg.publicUrl);
+        // A passkey belongs to a domain name; browsers refuse an IP address as its site.
+        if (net.isIP(u.hostname.replace(/^\[|\]$/g, ''))) return null;
         // Browsers offer passkeys on https and on localhost only.
         return u.protocol === 'https:' || u.hostname === 'localhost' ? { rpId: u.hostname, origins: [u.origin] } : null;
       } catch { return null; }
     }
     const m = /^localhost(?::(\d{1,5}))?$/i.exec(String(req.headers.host || ''));
-    return m ? { rpId: 'localhost', origins: [`http://localhost${m[1] ? `:${Number(m[1])}` : ''}`] } : null;
+    const port = m ? Number(m[1] || 80) : null;
+    if (!m || port !== server.address()?.port) return null;
+    return { rpId: 'localhost', origins: [`http://localhost${port === 80 ? '' : `:${port}`}`] };
   }
 
   function needRelyingParty(req) {
@@ -512,25 +547,29 @@ export function createApp(opts = {}) {
     const ext = path.extname(file);
     if (!MIME[ext]) return send(res, 404, 'Not found');
     fs.stat(file, (err, st) => {
-      if (err || !st.isFile()) return send(res, 404, 'Not found');
-      const etag = `"${st.size.toString(36)}-${Math.floor(st.mtimeMs).toString(36)}"`;
-      const headers = {
-        ...SECURITY_HEADERS,
-        'content-type': MIME[ext] || 'application/octet-stream',
-        'cache-control': ext === '.png' || ext === '.svg' ? 'public, max-age=86400' : 'no-cache',
-        etag,
-      };
-      if (pathname === '/sw.js') headers['service-worker-allowed'] = '/';
-      if (String(req.headers['if-none-match'] || '').replace(/^W\//, '') === etag) {
-        res.writeHead(304, headers);
-        return res.end();
+      // Nothing catches what is thrown in a callback: it must not be able to end the process.
+      try {
+        if (err || !st.isFile()) return send(res, 404, 'Not found');
+        const etag = `"${st.size.toString(36)}-${Math.floor(st.mtimeMs).toString(36)}"`;
+        const headers = {
+          ...SECURITY_HEADERS,
+          'content-type': MIME[ext] || 'application/octet-stream',
+          'cache-control': ext === '.png' || ext === '.svg' ? 'public, max-age=86400' : 'no-cache',
+          etag,
+        };
+        if (pathname === '/sw.js') headers['service-worker-allowed'] = '/';
+        if (String(req.headers['if-none-match'] || '').replace(/^W\//, '') === etag) {
+          res.writeHead(304, headers);
+          return res.end();
+        }
+        headers['content-length'] = st.size;
+        res.writeHead(200, headers);
+        if (req.method === 'HEAD') return res.end();
+        // Closes the file when the client leaves in the middle, and the response when the file cannot be read.
+        return pipeline(fs.createReadStream(file), res, () => {});
+      } catch {
+        return res.destroy();
       }
-      headers['content-length'] = st.size;
-      res.writeHead(200, headers);
-      if (req.method === 'HEAD') return res.end();
-      const stream = fs.createReadStream(file);
-      stream.on('error', () => res.destroy());
-      stream.pipe(res);
     });
   }
 
@@ -590,9 +629,11 @@ export function createApp(opts = {}) {
       ...s,
       settings: {
         ...settings,
-        networks: Object.fromEntries(Object.entries(networks).map(([n, v]) => [n, { ...v, rpcEndpoints: [] }])),
+        networks: Object.fromEntries(Object.entries(networks).map(([n, v]) => [n, { ...v, rpcEndpoints: [], explorerUrl: redactUrl(v.explorerUrl) }])),
         notify: { pausedUntil: notify.pausedUntil },
       },
+      // The node the network figures were read from is an RPC address as well.
+      networks: Object.fromEntries(Object.entries(s.networks).map(([n, v]) => { const { endpoint, ...sum } = v || {}; return [n, sum]; })),
       refs: Object.fromEntries(Object.entries(s.refs).map(([n, r]) => [n, { ...r, endpoints: {} }])),
       targets: s.targets.map((t) => ({ ...t, notes: '', ...(t.url ? { url: redactUrl(t.url) } : {}) })),
       pushDevices: [], notifyLast: {},
@@ -625,7 +666,10 @@ export function createApp(opts = {}) {
         if (existing) {
           const update = replace && !fromList.has(key);
           if (update) {
-            Object.assign(existing, cleanTarget(clean, existing));
+            // A backup leaves empty fields out, so what it does not mention was empty or off when
+            // it was made: a note, a mute, tags or a weekly maintenance added since go too.
+            Object.assign(existing, cleanTarget({ ...UNSET, ...clean }, existing));
+            existing.maintenanceUntil = 0;
             if (hash && existing.tokenHash !== hash) { existing.tokenHash = hash; result.agentTokens++; }
           }
           fromList.add(key);
@@ -762,16 +806,22 @@ export function createApp(opts = {}) {
       const rp = needRelyingParty(req);
       if (!passkeys().length) throw new HttpError(404, 'No passkey is registered');
       const { options, challenge } = authenticationOptions({ rpId: rp.rpId, allowCredentialIds: passkeys().map((p) => ({ id: p.id, transports: p.transports })) });
-      return send(res, 200, { options, token: loginChallenges.issue({ kind: 'login', challenge }) });
+      return send(res, 200, { options, token: loginChallenges.issue(challenge) });
     }
     if (pathname === '/api/passkeys/login' && method === 'POST') {
       if (!auth.allowAttempt(ip)) throw new HttpError(429, 'Too many attempts — try again in 15 minutes');
       const rp = needRelyingParty(req);
       const body = await readBody(req);
       if (!auth.allowAttempt(ip)) throw new HttpError(429, 'Too many attempts — try again in 15 minutes'); // parallel requests
+      const pending = loginChallenges.take(body.token);
+      if (!pending.challenge) {
+        // No credential was tried. Nothing is counted: such a failure says nothing about who is
+        // asking, and counting it would let anyone lock a real user out with made-up tokens.
+        const busy = pending.reason === 'busy';
+        log.warn(`[auth] failed passkey sign-in from ${ip}: ${busy ? 'too many sign-ins at once' : 'unknown, expired or already used challenge token'}`);
+        throw new HttpError(busy ? 429 : 401, busy ? 'Too many sign-ins at once — try again in a few minutes' : PASSKEY_FAILED);
+      }
       try {
-        const pending = loginChallenges.take(body.token);
-        if (!pending || pending.kind !== 'login') throw new Error('unknown, expired or already used challenge token');
         const id = body.response?.id;
         const cred = passkeys().find((p) => typeof id === 'string' && safeEqual(p.id, id));
         if (!cred) throw new Error('credential is not registered');
@@ -832,11 +882,12 @@ export function createApp(opts = {}) {
       sseClients.add(res);
       const wantsNotify = new URL(req.url, 'http://x').searchParams.get('notify') === '1';
       if (wantsNotify) notifyClients.add(res);
-      const ping = setInterval(() => {
+      res.ping = setInterval(() => {
         if (isAuthed(req)) push(res, ': ping\n\n');
-        else res.end(); // signed out everywhere or session expired
+        else endStream(res); // signed out everywhere or session expired
       }, 25000);
-      req.on('close', () => { clearInterval(ping); sseClients.delete(res); notifyClients.delete(res); });
+      req.on('close', () => endStream(res));
+      res.on('close', () => endStream(res));
       return undefined;
     }
 
@@ -865,6 +916,13 @@ export function createApp(opts = {}) {
       if (!action && method === 'PATCH') {
         const body = await readBody(req);
         const updated = cleanTarget(body, t);
+        // Becoming another target's twin is refused, as adding one is: imports and restores tell
+        // targets apart by this identity, and of two that share it one would be lost.
+        const key = targetKey(updated);
+        if (key !== targetKey(t) && store.targets.some((x) => x !== t && targetKey(x) === key)) {
+          throw new HttpError(409, t.type === 'masternode' ? `This ${updated.network} master node is already monitored`
+            : t.type === 'server' ? 'Another server already has this name' : 'Another target already monitors this address');
+        }
         Object.assign(t, updated);
         store.saveConfig();
         broadcast();
@@ -1080,6 +1138,8 @@ export function createApp(opts = {}) {
       if (!auth.checkPassword(String(body.current || ''))) throw new HttpError(401, 'Current password is wrong');
       const next = String(body.next || '');
       if (next.length < 10) throw new HttpError(400, 'New password must be at least 10 characters');
+      // Sign-in tries the admin password first: the same one for both would make every read-only user an admin.
+      if (auth.isViewerPassword(next)) throw new HttpError(400, 'Use a password different from the read-only password');
       auth.setPassword(next);
       auth.rotateSecret();
       dropStaleStreams();
@@ -1141,14 +1201,14 @@ export function createApp(opts = {}) {
 
   /** 200 while check cycles complete on time; for Docker, load balancers and uptime checks. */
   function health() {
-    const interval = Math.max(15, Number(store.settings.intervals.checkSec) || 60) * 1000;
+    const interval = Math.max(15, Number(store.settings.intervals.checkSec) || DEFAULT_CHECK_SEC) * 1000;
     const age = Date.now() - (engine.lastCycleDone || engine.startedAt);
     const checks = cfg.noScheduler || age < interval + 5 * 60000;
     const storage = !Object.keys(store.saveErrors).length;
     return { ok: checks && storage, checks, storage };
   }
 
-  const server = http.createServer(async (req, res) => {
+  async function handle(req, res) {
     let pathname;
     try {
       pathname = new URL(req.url, 'http://x').pathname;
@@ -1185,6 +1245,22 @@ export function createApp(opts = {}) {
       }], { 'content-type': 'application/json', 'cache-control': 'public, max-age=3600' });
     }
     return serveStatic(req, res, pathname);
+  }
+
+  const server = http.createServer((req, res) => {
+    // An 'error' event that nobody listens to ends the process. On a response there is nothing
+    // to do about one anyway: the client is gone, or the response was closed while data was queued.
+    res.on('error', () => {});
+    req.on('error', () => {}); // a request cut off by its client; whoever reads the body hears of it too
+    handle(req, res).catch((e) => {
+      log.error(`[http] ${req.method} ${String(req.url).slice(0, 200)}: ${e?.stack || e}`);
+      try {
+        if (res.headersSent) res.destroy();
+        else send(res, 500, 'Server error');
+      } catch {
+        res.destroy();
+      }
+    });
   });
   server.requestTimeout = 60000;
   server.headersTimeout = 20000;
@@ -1210,7 +1286,7 @@ export function createApp(opts = {}) {
         telegram.stop();
         clearTimeout(updateTimer);
         store.flushAll();
-        for (const r of sseClients) r.end();
+        for (const r of [...sseClients]) endStream(r);
         const closed = new Promise((r) => server.close(r));
         server.closeIdleConnections();
         const force = setTimeout(() => server.closeAllConnections(), 3000);

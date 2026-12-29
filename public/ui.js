@@ -84,6 +84,8 @@ export function toNum(v) {
 }
 export const arr = (v) => (Array.isArray(v) ? v : []);
 export const obj = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : {});
+/** `map[key]` for the map's own keys only: a name such as "constructor" from a link or a file finds nothing. */
+export const own = (map, key, fallback = null) => (typeof key === 'string' && Object.prototype.hasOwnProperty.call(map, key) ? map[key] : fallback);
 /** Text for display: strings and numbers as they are, everything else the fallback. */
 export function txt(v, fallback = DASH) {
   if (typeof v === 'string') return v.trim() === '' ? fallback : v;
@@ -135,9 +137,20 @@ export function short(s, a = 8, b = 6) {
   return s.length > a + b + 1 ? `${s.slice(0, a)}…${s.slice(-b)}` : s;
 }
 const validDate = (ts) => { const d = new Date(toNum(ts) ?? NaN); return Number.isNaN(d.getTime()) ? null : d; };
+// One formatter for every clock time: toLocaleTimeString() makes a new one on each call, which
+// is many times slower. Made again every ten minutes, so a changed system time zone shows.
+let timeFmt = null;
+let timeFmtAt = 0;
+function timeFormat() {
+  if (!timeFmt || Date.now() - timeFmtAt > 600000) {
+    timeFmt = new Intl.DateTimeFormat([], { hour: '2-digit', minute: '2-digit' });
+    timeFmtAt = Date.now();
+  }
+  return timeFmt;
+}
 export function clock(ts) {
   const d = validDate(ts);
-  return d ? d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : DASH;
+  return d ? timeFormat().format(d) : DASH;
 }
 export function when(ts) {
   const d = validDate(ts);
@@ -283,7 +296,9 @@ export function glyph(status, { size = 18, label = null } = {}) {
 /** Status pill: icon + words on a tinted background. */
 export function badge(status, label, { large = false } = {}) {
   const k = statusKey(status);
-  return el('span', { class: `pill s-${k}${large ? ' large' : ''}` }, glyph(k, { size: large ? 15 : 13 }), el('span', {}, label || STATUS[k].label));
+  // A long label is cut with "…" where there is no room: the whole text stays readable on hover.
+  const title = typeof label === 'string' && label.length > 28 ? label : null;
+  return el('span', { class: `pill s-${k}${large ? ' large' : ''}`, title }, glyph(k, { size: large ? 15 : 13 }), el('span', {}, label || STATUS[k].label));
 }
 
 /** Round tinted badge with the state's line icon (summary cards, empty states). */
@@ -334,11 +349,24 @@ function showTip(e, text) {
   tipEl.style.top = `${y < 8 ? e.clientY + 16 : y}px`;
 }
 function hideTip() { if (tipEl) tipEl.style.display = 'none'; }
-const tipTarget = (e) => (e.target instanceof Element ? e.target.closest('[data-tip]') : null);
+// The text is the element's data-tip, or it is made by a function registered for a selector.
+// Such text is only worked out when the pointer is on the element, not on every redraw.
+const tipMakers = [];
+export function lazyTip(selector, make) { tipMakers.push([selector, make]); }
+function tipText(e) {
+  if (!(e.target instanceof Element)) return null;
+  const fixed = e.target.closest('[data-tip]');
+  if (fixed) return fixed.dataset.tip;
+  for (const [selector, make] of tipMakers) {
+    const node = e.target.closest(selector);
+    if (node) { try { return make(node) || null; } catch { return null; } }
+  }
+  return null;
+}
 export function initTips() {
-  const on = (e) => { const t = tipTarget(e); if (t) showTip(e, t.dataset.tip); else hideTip(); };
+  const on = (e) => { const text = tipText(e); if (text) showTip(e, text); else hideTip(); };
   document.addEventListener('pointerover', on);
-  document.addEventListener('pointermove', (e) => { if (tipEl?.style.display === 'block' || tipTarget(e)) on(e); }, { passive: true });
+  document.addEventListener('pointermove', on, { passive: true });
   document.addEventListener('pointerdown', on);
   document.documentElement.addEventListener('pointerleave', hideTip);
   document.addEventListener('scroll', hideTip, { passive: true, capture: true });
@@ -350,32 +378,67 @@ export function initTips() {
 
 const canDialog = typeof HTMLDialogElement !== 'undefined' && 'showModal' in HTMLDialogElement.prototype;
 
-/** A sheet with custom content: `build(box, finish)` fills it and calls finish(value) to close. */
+const openSheets = new Set(); // one "close now" function per sheet that is open
+
+/**
+ * Closes every open sheet at once, as if each had been dismissed: what waited for an answer
+ * gets the sheet's "dismissed" value, so nothing that was only asked about is carried out.
+ * For when the app locks or signs out — sheets live outside the app's own element.
+ */
+export function dismissSheets() {
+  for (const close of [...openSheets]) close();
+  hideTip();
+}
+
+/**
+ * A sheet with custom content: `build(box, finish, isOpen)` fills it and calls finish(value)
+ * to close. `isOpen()` turns false once the sheet is closed or dismissed: check it after
+ * waiting for something before acting on the answer.
+ */
 export function openSheet({ title, message, body, buttons, build, role = 'dialog', dismiss = null, wide = false }) {
   return new Promise((resolve) => {
     const id = uid('sheet');
-    let done = false;
+    let state = 'open'; // open -> closing (animation runs) -> closed
+    let answer = dismiss;
+    let timer = null;
     const dlg = el('dialog', {
       class: `sheet${wide ? ' wide' : ''}`, role, 'aria-modal': 'true', 'aria-labelledby': `${id}-t`, 'aria-describedby': message ? `${id}-m` : null,
     });
-    const finish = (value) => {
-      if (done) return;
-      done = true;
-      dlg.classList.add('closing');
-      setTimeout(() => {
-        dlg.close();
-        dlg.remove();
-        if (!document.querySelector('dialog.sheet')) document.documentElement.classList.remove('modal-open');
-        resolve(value);
-      }, reducedMotion() ? 0 : 170);
+    // Removes the sheet now. An answer already given (the closing animation was running) stands.
+    const remove = () => {
+      if (state === 'closed') return;
+      state = 'closed';
+      clearTimeout(timer);
+      openSheets.delete(remove);
+      if (dlg.open) dlg.close();
+      dlg.remove();
+      if (!document.querySelector('dialog.sheet')) document.documentElement.classList.remove('modal-open');
+      resolve(answer);
     };
+    const finish = (value) => {
+      if (state !== 'open') return;
+      state = 'closing';
+      answer = value;
+      dlg.classList.add('closing');
+      timer = setTimeout(remove, reducedMotion() ? 0 : 170);
+    };
+    openSheets.add(remove);
     dlg.addEventListener('cancel', (e) => { e.preventDefault(); finish(dismiss); });
-    dlg.addEventListener('click', (e) => { if (e.target === dlg) finish(dismiss); });
+    // Only a press that starts and ends on the backdrop closes the sheet. Selecting the text of
+    // a field and letting go outside the box also "clicks" the dialog, and must not close it.
+    let downOn = null;
+    let upOn = null;
+    dlg.addEventListener('pointerdown', (e) => { downOn = e.target; upOn = null; });
+    dlg.addEventListener('pointerup', (e) => { upOn = e.target; });
+    dlg.addEventListener('click', (e) => {
+      if (e.target === dlg && downOn === dlg && upOn === dlg) finish(dismiss);
+      downOn = null; upOn = null;
+    });
     const box = el('div', { class: 'sheet-box' },
       el('div', { class: 'sheet-grabber', 'aria-hidden': 'true' }),
       el('h2', { id: `${id}-t`, class: 'sheet-title' }, title),
       message ? el('p', { id: `${id}-m`, class: 'sheet-msg' }, message) : null);
-    if (build) build(box, finish);
+    if (build) build(box, finish, () => state === 'open');
     else {
       if (body) box.append(body);
       box.append(el('div', { class: 'sheet-actions' }, buttons.map((b) => el('button', {

@@ -23,6 +23,7 @@ export class Auth {
   constructor(store, { adminPassword = '', cookieSecure = false, log = console } = {}) {
     this.store = store;
     this.cookieSecure = cookieSecure;
+    this.log = log;
     this.attempts = new Map();
     const a = store.auth;
     if (!a.sessionSecret) a.sessionSecret = randomToken(32);
@@ -35,6 +36,12 @@ export class Auth {
         log.info('[auth] admin password set from ADMIN_PASSWORD');
       }
       a.envPasswordHash = hashPassword(adminPassword);
+    }
+    // The two passwords must differ: sign-in tries the admin password first, so the same
+    // password for both would make every read-only user an admin.
+    if (adminPassword && a.viewerHash && verifyPassword(adminPassword, a.viewerHash) && verifyPassword(adminPassword, a.passwordHash)) {
+      a.viewerHash = null;
+      log.warn('[auth] read-only access was switched off: its password is the same as ADMIN_PASSWORD — set a different one in Settings');
     }
     if (!a.passwordHash) {
       const generated = randomToken(12);
@@ -76,7 +83,10 @@ export class Auth {
 
   /**
    * Sign out one session: its cookie stays unusable even for someone who kept a copy.
-   * Sessions are stateless, so the server remembers the signed-out ones (nonce -> expiry).
+   * Sessions are stateless, so the server remembers the signed-out ones (nonce -> expiry)
+   * until they would have expired anyway. None is ever forgotten earlier: a session that
+   * dropped off the list would work again. Should the list grow past its limit, every
+   * session is ended instead (a new session key), which empties it.
    */
   revoke(value) {
     const payload = this.payloadOf(value); // only real sessions, or anyone could fill the list
@@ -84,11 +94,14 @@ export class Auth {
     const [, exp, nonce] = payload.split('.');
     const now = Date.now();
     if (!nonce || !(Number(exp) > now)) return false;
-    const list = Object.entries(this.store.auth.revoked || {}).filter(([, e]) => e > now);
-    list.push([nonce, Number(exp)]);
-    // Over the cap, forget those that expire soonest.
-    list.sort((a, b) => b[1] - a[1]);
-    this.store.auth.revoked = Object.fromEntries(list.slice(0, MAX_REVOKED));
+    const list = Object.fromEntries(Object.entries(this.store.auth.revoked || {}).filter(([, e]) => e > now));
+    list[nonce] = Number(exp);
+    if (Object.keys(list).length > MAX_REVOKED) {
+      this.log.warn(`[auth] more than ${MAX_REVOKED} signed-out sessions to remember: every device is signed out`);
+      this.rotateSecret();
+      return true;
+    }
+    this.store.auth.revoked = list;
     this.store.saveConfig();
     return true;
   }
@@ -96,6 +109,11 @@ export class Auth {
   sign(payload) {
     const scope = payload.startsWith('r1.') ? `\n${this.store.auth.viewerHash}` : '';
     return crypto.createHmac('sha256', this.store.auth.sessionSecret).update(payload + scope).digest('base64url');
+  }
+
+  /** True when `pw` is the read-only password. */
+  isViewerPassword(pw) {
+    return verifyPassword(pw, this.store.auth.viewerHash);
   }
 
   /** Read-only login. Changing or removing the password ends every read-only session. */

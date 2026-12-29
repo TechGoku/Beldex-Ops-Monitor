@@ -15,7 +15,7 @@ import java.util.regex.Pattern;
  */
 public final class ServerAddress {
 
-    public enum Problem { EMPTY, NOT_AN_ADDRESS, HTTPS_REQUIRED }
+    public enum Problem { EMPTY, NOT_AN_ADDRESS, HTTPS_REQUIRED, AMBIGUOUS_NAME }
 
     public static final class InvalidAddressException extends Exception {
         public final Problem problem;
@@ -43,12 +43,19 @@ public final class ServerAddress {
     public final boolean encrypted;
     /** True for this device ("localhost", 127.0.0.1, ::1). */
     public final boolean loopback;
+    /** True for this device and for private networks: the addresses that may use plain http. */
+    public final boolean local;
+    /** True when "http://" or "https://" was typed; false when the scheme was chosen here. */
+    public final boolean schemeGiven;
 
-    private ServerAddress(String origin, String host, boolean encrypted, boolean loopback) {
+    private ServerAddress(String origin, String host, boolean encrypted, boolean loopback, boolean local,
+            boolean schemeGiven) {
         this.origin = origin;
         this.host = host;
         this.encrypted = encrypted;
         this.loopback = loopback;
+        this.local = local;
+        this.schemeGiven = schemeGiven;
     }
 
     public static ServerAddress parse(String input) throws InvalidAddressException {
@@ -138,6 +145,7 @@ public final class ServerAddress {
         }
 
         // A monitor on this device (development, "adb reverse") has no certificate.
+        boolean schemeGiven = scheme != null;
         if (scheme == null) scheme = loopback ? "http" : "https";
         boolean encrypted = scheme.equals("https");
         if (!encrypted && !local) throw new InvalidAddressException(Problem.HTTPS_REQUIRED);
@@ -145,7 +153,7 @@ public final class ServerAddress {
         StringBuilder origin = new StringBuilder(scheme).append("://");
         if (ipv6) origin.append('[').append(host).append(']'); else origin.append(host);
         if (port != -1 && port != (encrypted ? 443 : 80)) origin.append(':').append(port);
-        return new ServerAddress(origin.toString(), host, encrypted, loopback);
+        return new ServerAddress(origin.toString(), host, encrypted, loopback, local, schemeGiven);
     }
 
     /** True when both are valid addresses with the same scheme, host and port. */
@@ -159,6 +167,7 @@ public final class ServerAddress {
 
     private static String asciiHost(String hostPart) throws InvalidAddressException {
         String h = hostPart.endsWith(".") ? hostPart.substring(0, hostPart.length() - 1) : hostPart;
+        if (isReadDifferentlyByBrowsers(h)) throw new InvalidAddressException(Problem.AMBIGUOUS_NAME);
         try {
             h = IDN.toASCII(h, IDN.USE_STD3_ASCII_RULES).toLowerCase(Locale.ROOT);
         } catch (IllegalArgumentException e) {
@@ -168,6 +177,20 @@ public final class ServerAddress {
             throw new InvalidAddressException(Problem.NOT_AN_ADDRESS);
         }
         return h;
+    }
+
+    /**
+     * The conversion to ASCII used here (IDNA 2003) rewrites or drops four characters that browsers
+     * (IDNA 2008) keep: sharp s becomes "ss", final sigma becomes sigma, and the two zero-width
+     * joiners vanish. The name stored by the app would then be another one than the browser opens,
+     * so a name with one of them has to be entered in its "xn--" form.
+     */
+    private static boolean isReadDifferentlyByBrowsers(String host) {
+        for (int i = 0; i < host.length(); i++) {
+            char c = host.charAt(i);
+            if (c == '\u00df' || c == '\u1e9e' || c == '\u03c2' || c == '\u200c' || c == '\u200d') return true;
+        }
+        return false;
     }
 
     private static byte[] ipv6Bytes(String literal) throws InvalidAddressException {

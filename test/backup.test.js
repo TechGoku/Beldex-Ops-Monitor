@@ -1,6 +1,7 @@
 // Encrypted full backup (export and restore with a passphrase) and the Android asset links.
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -98,6 +99,31 @@ test('backup file: format, round trip, and any change to it is detected', async 
   }
 });
 
+test('backup file: parameters that ask for too much work are refused before any of it is done', async () => {
+  // The parameters of the key derivation are read from the file. Memory was bounded; the work (N * r * p) was
+  // not, so a file could keep one of the four worker threads busy for 64 times as long as a real backup does.
+  const real = crypto.scrypt;
+  const derived = [];
+  crypto.scrypt = (pw, salt, len, opts, cb) => { derived.push(opts.N * opts.r * opts.p); return real(pw, salt, len, opts, cb); };
+  try {
+    const env = await encryptBackup({ targets: [] }, PHRASE);
+    assert.deepEqual(derived, [2 ** 19], 'what this version writes');
+    derived.length = 0;
+    const withKdf = (kdf) => ({ ...env, kdf: { ...env.kdf, ...kdf } });
+    for (const kdf of [{ p: 16 }, { p: 9 }, { N: 2 ** 18, p: 16 }, { N: 2 ** 21, r: 1, p: 16 }, { N: 2 ** 20, r: 2, p: 4 }, { N: 2 ** 14, r: 32, p: 16 }, { N: 2 ** 17, r: 8, p: 5 }]) {
+      await assert.rejects(decryptBackup(withKdf(kdf), PHRASE), { message: 'Wrong passphrase or damaged backup file' }, JSON.stringify(kdf));
+    }
+    assert.deepEqual(derived, [], 'none of them got as far as the derivation');
+    // Up to eight times the present work is accepted, so files written with stronger settings later can be read:
+    // these fail only because the key no longer fits (the parameters are part of what is authenticated).
+    for (const kdf of [{ N: 2 ** 14, p: 16 }, { N: 2 ** 15, p: 2 }]) await assert.rejects(decryptBackup(withKdf(kdf), PHRASE), { message: 'Wrong passphrase or damaged backup file' });
+    assert.deepEqual(derived, [2 ** 21, 2 ** 19]);
+    assert.deepEqual(await decryptBackup(env, PHRASE), { targets: [] });
+  } finally {
+    crypto.scrypt = real;
+  }
+});
+
 // ---------------------------------------------------------------- export and restore
 
 test('encrypted backup: a fresh monitor restored from it has the targets, channels, agents and phones', async () => {
@@ -127,7 +153,7 @@ test('encrypted backup: a fresh monitor restored from it has the targets, channe
   // The plain export is what it was: no secrets.
   const plain = await src.call('/api/export');
   assert.equal(plain.json.format, 1);
-  for (const secret of [SECRETS.ntfy, SECRETS.telegram, SECRETS.slackToken, SECRETS.slackSigning, 'secret-path-xyz', 'tokenHash', src.app.store.vapid.privateKey]) assert.ok(!plain.text.includes(secret), secret);
+  for (const secret of [SECRETS.ntfy, SECRETS.telegram, SECRETS.slackToken, SECRETS.slackSigning, 'secret-path-xyz', 'tokenHash', src.app.store.vapid.privateKey, 'rpc-pw-secret', 'site-pw']) assert.ok(!plain.text.includes(secret), secret);
 
   const dst = await startApp();
   const ownSecret = dst.app.store.auth.sessionSecret;
@@ -225,6 +251,49 @@ test('encrypted backup: merge adds to what is there, replace makes the monitor m
   assert.deepEqual([r.json.restored.removed, m.app.store.settings.notify.telegram.botToken, m.app.store.targets.length, m.app.store.pushSubscriptions.length], [2, '', 0, 0]);
 });
 
+test('encrypted backup: "replace" also undoes what was set on a target after the backup was made', async () => {
+  const app = await startApp();
+  const dead = 'http://127.0.0.1:9';
+  app.app.store.updateSettings({ networks: { mainnet: { rpcEndpoints: [dead] } } }); // nothing here leaves this machine
+  const add = async (body) => (await app.call('/api/targets', 'POST', body)).json.target;
+  const web = await add({ type: 'http', name: 'web', url: `${dead}/web` });
+  const mn = await add({ type: 'masternode', name: 'mn', pubkey: 'b'.repeat(64) });
+  const srv = await add({ type: 'server', name: 'srv' });
+  const full = { type: 'explorer', name: 'exp', url: `${dead}/exp`, notes: 'in the backup', contains: 'Height', expectStatus: 200, heightRegex: 'H (\\d+)', tags: ['a'], muted: true, insecure: true, public: true,
+    schedule: { days: [1], start: '02:00', minutes: 30 } };
+  const exp = await add(full);
+  const backup = (await app.call('/api/export', 'POST', { passphrase: PHRASE })).json;
+  const inside = await decryptBackup(backup, PHRASE);
+  assert.deepEqual(Object.keys(inside.targets[0]).sort(), ['name', 'type', 'url'], 'a field that was never set is not in the file');
+
+  // Afterwards: a note, a mute, a weekly maintenance, other expectations, a maintenance that is running.
+  const later = { notes: 'added later', contains: 'added later', expectStatus: 503, heightRegex: 'x(\\d+)', tags: ['later'], muted: true, insecure: true, public: true, schedule: { days: [2, 3], start: '01:00', minutes: 60 } };
+  assert.equal((await app.call(`/api/targets/${web.id}`, 'PATCH', later)).status, 200);
+  assert.equal((await app.call(`/api/targets/${mn.id}`, 'PATCH', { probePorts: false, muted: true, notes: 'n', tags: ['t'] })).status, 200);
+  assert.equal((await app.call(`/api/targets/${exp.id}`, 'PATCH', { ...later, muted: false, public: false, insecure: false })).status, 200);
+  for (const t of [web, srv]) assert.equal((await app.call(`/api/targets/${t.id}/maintenance`, 'POST', { minutes: 600 })).status, 200);
+  const byName = () => Object.fromEntries(app.app.store.targets.map((t) => [t.name, t]));
+  const optional = (t) => ({ notes: t.notes, contains: t.contains, expectStatus: t.expectStatus, heightRegex: t.heightRegex, tags: t.tags, muted: t.muted, insecure: t.insecure, public: t.public, schedule: t.schedule });
+
+  // Merging leaves what is here alone.
+  let r = await app.call('/api/import', 'POST', { backup, passphrase: PHRASE, mode: 'merge' });
+  assert.deepEqual([r.status, r.json.added, r.json.skipped.length], [200, [], 4]);
+  assert.deepEqual(optional(byName().web), later);
+  assert.ok(byName().web.maintenanceUntil > Date.now());
+
+  // Replacing makes the target what it was. Before, only the fields the file mentions were put back, and
+  // a file does not mention what was empty: the mute, the weekly maintenance and the note all stayed.
+  r = await app.call('/api/import', 'POST', { backup, passphrase: PHRASE, mode: 'replace' });
+  assert.deepEqual([r.status, r.json.skipped.map((x) => x.reason), r.json.restored.removed], [200, Array(4).fill('already monitored — updated from the backup'), 0]);
+  const now = byName();
+  assert.deepEqual(optional(now.web), { notes: '', contains: '', expectStatus: null, heightRegex: '', tags: [], muted: false, insecure: false, public: false, schedule: null });
+  assert.deepEqual([now.mn.probePorts, now.mn.muted, now.mn.notes, now.mn.tags, now.mn.pubkey, now.mn.network], [true, false, '', [], 'b'.repeat(64), 'mainnet']);
+  assert.deepEqual(optional(now.exp), { notes: 'in the backup', contains: 'Height', expectStatus: 200, heightRegex: 'H (\\d+)', tags: ['a'], muted: true, insecure: true, public: true, schedule: { days: [1], start: '02:00', minutes: 30 } });
+  assert.deepEqual([now.web.maintenanceUntil, now.srv.maintenanceUntil], [0, 0], 'a maintenance that was running is over');
+  assert.deepEqual([now.web.id, now.web.url, now.srv.id, now.srv.tokenHash], [web.id, `${dead}/web`, srv.id, app.app.store.targets[2].tokenHash], 'still the same targets, with their history');
+  assert.equal((await app.call('/api/state')).status, 200);
+});
+
 test('encrypted backup: what is inside is checked like any other input', async () => {
   const dst = await startApp();
   const evil = await encryptBackup({
@@ -254,7 +323,7 @@ test('encrypted backup: what is inside is checked like any other input', async (
   assert.notEqual(store.targets[0].id, 'chosen-id');
   const s = store.settings;
   assert.deepEqual([s.intervals.checkSec, s.thresholds.diskWarnPct, s.blockTimeSec, s.surprise, s.networks.moon, s.notify.telegram.botToken, s.notify.webhook.url, s.notify.minSeverity, s.notify.slack.channel, s.notify.pausedUntil],
-    [60, 60, 30, undefined, undefined, '', '', 'warn', '#ok-channel', 0]);
+    [300, 60, 30, undefined, undefined, '', '', 'warn', '#ok-channel', 0]);
   assert.deepEqual([s.networks.mainnet.rpcEndpoints.length, s.networks.testnet.enabled], [5, true], 'the valid parts are applied, the others left as they were');
   assert.deepEqual(store.vapid, ownVapid, 'unusable push keys are not taken over');
   assert.equal(JSON.stringify(store.auth), ownAuth);

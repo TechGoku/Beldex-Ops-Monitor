@@ -1,12 +1,12 @@
 /* Beldex Ops Monitor — monitoring views: dashboard, alerts, events, target detail, reports. */
 import {
-  el, $, put, morphChildren, badge, glyph, icon, orb, toast, act, confirmSheet, promptSheet, actionSheet,
+  el, $, put, morphChildren, badge, glyph, icon, orb, toast, act, confirmSheet, promptSheet, actionSheet, lazyTip,
   num, dur, ago, bytes, rate, millis, uptimePct, short, clock, when, dayLabel, isoTime, dateOnly, fixed, txt, toNum, arr, obj, plural, DASH,
 } from './ui.js';
 import { timeChart, dayStrip, ring, gauge, donut } from './charts.js';
 import { NETWORKS } from './importer.js';
 import {
-  S, api, refresh, render, isAdmin, remember, pause, desktop,
+  S, api, refresh, render, isAdmin, remember, pause, desktop, localOnly,
   NET_LABEL, netOf, RANK, TYPE_LABEL, GROUPS, groupOf, typeLine, statusOf, targetHref,
   pageHead, section, sectionWith, group, card, foot, seg, banner, emptyState, skeleton, copyBtn, toggle,
   alertRow, ackText, ackButtons, sevWord, installButton, isStandalone, enablePush,
@@ -24,9 +24,10 @@ const STATE_WORD = { ok: 'healthy', warn: 'warning', crit: 'critical', unknown: 
 
 const CODE_LABEL = { '-1': 'Unknown', 0: 'OK', 1: 'OK (info)', 2: 'Warning', 3: 'Critical' };
 
+const HALF_HOUR = 30 * 60000;
+
 /** 288 five-minute buckets -> 48 half-hour cells showing the worst status. */
 export function strip(timeline, big = false) {
-  const now = Date.now();
   const cells = [];
   const tl = arr(timeline);
   let bad = 0; let warn = 0; let known = 0;
@@ -35,16 +36,21 @@ export function strip(timeline, big = false) {
     const code = slice.length ? Math.max(...slice) : null;
     if (code != null) known++;
     if (code === 3) bad++; else if (code === 2) warn++;
-    const end = now - (47 - i) * 30 * 60000;
-    cells.push(el('span', {
-      class: `cell${code == null ? '' : ` c${code}`}`,
-      'data-tip': `${clock(end - 30 * 60000)}–${clock(end)} · ${code == null ? 'No data' : CODE_LABEL[code] || 'Unknown'}`,
-    }));
+    cells.push(el('span', { class: `cell${code == null ? '' : ` c${code}`}` }));
   }
   const label = !known ? 'Status over the last 24 hours: no data yet'
     : `Status over the last 24 hours: ${bad ? `${bad} half-hours critical` : 'no critical periods'}${warn ? `, ${warn} with warnings` : ''}`;
-  return el('div', { class: `strip${big ? ' big' : ''}`, role: 'img', 'aria-label': label }, cells);
+  // data-end: the time the last cell ends at; the cells' tooltips are worked out from it.
+  return el('div', { class: `strip${big ? ' big' : ''}`, role: 'img', 'aria-label': label, 'data-end': Date.now() }, cells);
 }
+// A cell's time span is only put into words while the pointer is on it: with 48 cells a strip
+// and a strip on every card, writing them all out on each redraw took most of the drawing time.
+lazyTip('.strip > .cell', (cell) => {
+  const row = cell.parentNode;
+  const end = Number(row.dataset.end) - (row.children.length - 1 - Array.prototype.indexOf.call(row.children, cell)) * HALF_HOUR;
+  const code = /(?:^|\s)c(-?\d+)(?:\s|$)/.exec(cell.className)?.[1];
+  return `${clock(end - HALF_HOUR)}–${clock(end)} · ${code == null ? 'No data' : CODE_LABEL[code] || 'Unknown'}`;
+});
 
 // ------------------------------------------------------------------ resource gauges (server targets)
 
@@ -211,7 +217,7 @@ export function dashboardView() {
   const box = el('div', { id: 'cards' });
   fillCards(box);
   frag.append(box);
-  if (S.selecting) frag.append(bulkBar());
+  if (S.selecting && isAdmin()) frag.append(bulkBar());
   return frag;
 }
 
@@ -241,8 +247,9 @@ function sectionList() {
     const items = rest.filter((t) => groupOf(t) === g);
     if (items.length) secs.push([g, label, items]);
   }
+  const rows = listMode();
   const nodes = secs.map(([key, label, items]) => el('section', { class: 'tsec', 'data-key': key },
-    el('h2', { class: 'ghead' }, `${label} · ${items.length}`), el('div', { class: 'cards' }, items.map(targetCard))));
+    el('h2', { class: 'ghead' }, `${label} · ${items.length}`), el('div', { class: 'cards' }, items.map((t) => targetCard(t, rows)))));
   if (all.length > list.length) {
     nodes.push(el('div', { class: 'more' }, el('button', { type: 'button', class: 'btn', onclick: () => { S.showAll = true; renderCards(); } }, `Show all ${num(all.length)} targets`)));
   }
@@ -256,7 +263,8 @@ function fillCards(box) {
 }
 function renderCards() { const box = $('#cards'); if (box) fillCards(box); }
 
-function targetCard(t) {
+/** One target as a card, or as a list row (`row`): a row shows no type line, ring or 24 h strip, so none is built. */
+function targetCard(t, row = false) {
   const r = t.result;
   const st = statusOf(t);
   const problems = arr(r?.problems).filter((p) => p && p.severity !== 'ok').sort((a, b) => (RANK[b.severity] || 0) - (RANK[a.severity] || 0));
@@ -271,14 +279,16 @@ function targetCard(t) {
     const n = $('#selcount');
     if (n) n.textContent = `${S.selected.size} selected`;
   };
+  // Selection mode: the card is a checkbox, and a checkbox is switched with Space (Enter works as on any link).
+  const spaceToggles = (e) => { if (S.selecting && (e.key === ' ' || e.key === 'Spacebar')) toggleSel(e); };
   let mini = null;
-  if (t.type === 'server' && r?.data && typeof r.data === 'object' && !r.data.waiting) {
+  if (!row && t.type === 'server' && r?.data && typeof r.data === 'object' && !r.data.waiting) {
     const w = worstGauge(serverGauges(r.data, S.data.settings.thresholds));
     if (w) mini = ring({ value: w.value, status: w.status, size: 44, thickness: 4, center: String(Math.round(w.value)), label: gaugeLabel(w), animate: false });
   }
   const net = netOf(t);
   return el('a', {
-    class: `card target${sel ? ' selected' : ''}`, href: targetHref(t.id), onclick: toggleSel,
+    class: `card target${sel ? ' selected' : ''}`, href: targetHref(t.id), onclick: toggleSel, onkeydown: spaceToggles,
     role: S.selecting ? 'checkbox' : null, 'aria-checked': S.selecting ? String(sel) : null,
   },
   el('span', { class: 't-check', 'aria-hidden': 'true' }, icon(sel ? 'check-circle' : 'circle', { size: 22 })),
@@ -288,9 +298,9 @@ function targetCard(t) {
       t.maintenance ? icon('wrench', { size: 14, cls: 'muted', label: 'In maintenance' }) : null,
       t.muted ? icon('bell-off', { size: 14, cls: 'muted', label: 'Muted' }) : null),
     badge(st)),
-  el('div', { class: 't-type' }, [typeLine(t), ...arr(t.tags)].join(' · ')),
+  row ? null : el('div', { class: 't-type' }, [typeLine(t), ...arr(t.tags)].join(' · ')),
   el('div', { class: 't-mid' }, el('div', { class: 't-sum' }, line), mini),
-  el('div', { class: 't-strip' }, strip(t.timeline)),
+  row ? null : el('div', { class: 't-strip' }, strip(t.timeline)),
   el('div', { class: 't-foot' },
     el('span', {}, `${uptimePct(t.uptime24h)} uptime · last 24 h`),
     el('span', {}, r ? `checked ${ago(r.checkedAt)}` : '')),
@@ -338,7 +348,7 @@ function bulkBar() {
   };
   return el('div', { class: 'card bulkbar', role: 'toolbar', 'aria-label': 'Actions for the selected targets' },
     el('b', { id: 'selcount', class: 'num' }, `${S.selected.size} selected`),
-    b('All shown', () => { visibleTargets().forEach((t) => S.selected.add(t.id)); render(); }),
+    b('All matching', () => { visibleTargets().forEach((t) => S.selected.add(t.id)); render(); }),
     b('None', () => { S.selected.clear(); render(); }),
     el('span', { class: 'grow' }),
     el('button', { type: 'button', class: 'btn small primary sheet-trigger', onclick: openActions }, 'Actions…'),
@@ -369,7 +379,8 @@ function banners() {
           onclick: act(async () => { await enablePush(); toast('Notifications are on', 'ok'); await refresh(); }),
         }, 'Turn on'), dismiss));
     } else if (!arr(d.pushDevices).length) {
-      out.push(banner('info', 'No device receives push notifications yet. Set up your phone or this computer.',
+      out.push(banner('info', localOnly() ? 'No device receives push notifications yet. Set up this computer; your phone is reached through Slack, Telegram, ntfy or a webhook.'
+        : 'No device receives push notifications yet. Set up your phone or this computer.',
         el('a', { class: 'btn small primary', href: '#/welcome' }, 'Set up'), installButton({ compact: true }), dismiss));
     }
   }
@@ -569,6 +580,16 @@ export function detailView(id) {
 
 /** Panels that load on their own keep their node between refreshes, so hover and open tables survive. */
 export const panels = new Map();
+const PANELS_KEPT = 4;
+/**
+ * Forgets panels that are no longer on the page, but for the few loaded last (going back to
+ * the page just left shows its charts at once). Without this every target ever opened kept
+ * its charts in memory until the app was reloaded.
+ */
+export function prunePanels() {
+  const gone = [...panels].filter(([, p]) => !p.node.isConnected).sort((a, b) => b[1].at - a[1].at);
+  for (const [key] of gone.slice(PANELS_KEPT)) panels.delete(key);
+}
 function loadedPanel(key, maxAgeMs, load, kind) {
   let p = panels.get(key);
   if (!p) { p = { node: el('div', { 'data-panel': key }, skeleton(kind)), at: 0, ok: false }; panels.set(key, p); }

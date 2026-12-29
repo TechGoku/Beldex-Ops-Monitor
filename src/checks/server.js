@@ -22,10 +22,14 @@ function bool(v) {
   if (v === false || v === 0 || v === 'false') return false;
   return null;
 }
-/** Printable text of at most `max` characters, else null. */
+/**
+ * Printable text of at most `max` characters, else null. An address inside it loses its
+ * `user:password@` (before the text is cut, so no half of a password is left behind): a
+ * check's name is often its URL, and an error message often quotes one.
+ */
 function text(v, max) {
   if (typeof v !== 'string' && typeof v !== 'number') return null;
-  const s = String(v).replace(/[\u0000-\u001f\u007f]+/g, ' ').trim();
+  const s = redactUrl(String(v).replace(/[\u0000-\u001f\u007f]+/g, ' ')).trim();
   return s ? s.slice(0, max) : null;
 }
 /** Copy of `o` without the fields that are null (keeps stored reports small). */
@@ -83,7 +87,7 @@ function cleanHost(h) {
 }
 
 function cleanDaemon(d, rpc) {
-  const out = { rpc: redactUrl(rpc), ok: bool(d.ok) === true };
+  const out = { rpc, ok: bool(d.ok) === true };
   const error = text(d.error, MESSAGE);
   if (error) out.error = error;
   if (isObj(d.info)) {
@@ -123,7 +127,8 @@ function cleanBelnet(b) {
  * sender like that is broken or not our agent; the caller keeps the last good report.
  * Everything else is repaired quietly: numbers sent as text are converted, values of the
  * wrong type and unknown fields are left out, long text and long lists are cut, and
- * credentials are removed from addresses. Sanitising a sanitised report changes nothing.
+ * credentials are removed from every address, wherever in the text it stands. Sanitising
+ * a sanitised report changes nothing.
  */
 export function sanitizeReport(body) {
   if (!isObj(body)) throw new ReportError('report must be an object');
@@ -147,8 +152,8 @@ export function sanitizeReport(body) {
     })),
     beldexd: entries(body, 'beldexd', 'rpc')?.map(([d, rpc]) => cleanDaemon(d, rpc)),
     http: entries(body, 'http')?.map(([h, , i]) => compact({
-      name: text(h.name, NAME) || redactUrl(text(h.url, NAME) || `check ${i + 1}`),
-      url: text(h.url, MESSAGE) && redactUrl(text(h.url, MESSAGE)),
+      name: text(h.name, NAME) || text(h.url, NAME) || `check ${i + 1}`,
+      url: text(h.url, MESSAGE),
       ok: bool(h.ok) === true, status: nonNeg(h.status), error: text(h.error, MESSAGE), ms: nonNeg(h.ms),
     })),
   });
