@@ -4,6 +4,7 @@
   "version": "1.3.0",
   "description": "Desktop app for Beldex Ops Monitor: tray status and native alerts for masternodes, explorers and exit nodes.",
   "main": "main.js",
+  "homepage": "https://github.com/TechGoku/Beldex-Ops-Monitor",
   "author": "Beldex Ops Monitor",
   "license": "MIT",
   "engines": {
@@ -12,10 +13,19 @@
   "scripts": {
     "start": "electron .",
     "smoke": "electron . --smoke",
+    "smoke:local": "electron . --smoke-local",
+    "smoke:setup": "electron . --smoke-local=setup",
+    "smoke:upgrade": "electron . --smoke-local=upgrade",
+    "smoke:redirect": "electron . --smoke-local=redirect",
+    "smoke:lock": "BDX_SMOKE_STUBS=test/stubs electron . --smoke-local=lock",
+    "test": "node test/fingerprint.test.js && electron test/monitor-host.test.js",
     "dist": "electron-builder --publish never",
-    "dist:linux": "electron-builder --linux AppImage --publish never",
+    "dist:linux": "electron-builder --linux AppImage deb --publish never",
     "dist:win": "electron-builder --win nsis --publish never",
     "dist:mac": "electron-builder --mac dmg --publish never"
+  },
+  "dependencies": {
+    "web-push": "^3.6.7"
   },
   "devDependencies": {
     "electron": "^45.7.0",
@@ -39,18 +49,39 @@
       "setup-preload.js",
       "offline.html",
       "offline.js",
-      "icons/**"
+      "monitor-host.js",
+      "fingerprint.js",
+      "smoke-local.js",
+      "icons/**",
+      {
+        "from": "..",
+        "to": "monitor",
+        "filter": [
+          "package.json",
+          "src/**",
+          "public/**",
+          "agent/**",
+          "!**/__pycache__{,/**}"
+        ]
+      }
     ],
     "directories": {
       "output": "dist"
     },
     "linux": {
       "target": [
-        "AppImage"
+        "AppImage",
+        "deb"
       ],
-      "category": "Network",
+      "category": "Network;Monitor",
+      "synopsis": "Tray monitor and alerts for Beldex masternodes, explorers and exit nodes",
+      "description": "Watches Beldex masternodes, daemons, explorers, BelNet exit nodes and servers from the system tray and raises native alerts. It can run the monitor itself on this computer, or show one that you host on a server.",
+      "maintainer": "Beldex Ops Monitor <TechGoku@users.noreply.github.com>",
       "icon": "icons/icon-512.png",
       "syncDesktopName": true
+    },
+    "deb": {
+      "packageCategory": "net"
     },
     "win": {
       "target": [

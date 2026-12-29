@@ -7,4 +7,11 @@ contextBridge.exposeInMainWorld('bdxDesktop', {
   status: (summary) => ipcRenderer.send('bdx:status', summary),
   onCommand: (cb) => ipcRenderer.on('bdx:command', (_e, cmd) => cb(cmd)),
   onNavigate: (cb) => ipcRenderer.on('bdx:navigate', (_e, hash) => cb(hash)),
+  // The app's window lock ("Require Touch ID / fingerprint to open"). Both resolve to
+  // { kind: 'fingerprint' | 'touchid' | null, enabled }; kind is null when this computer has
+  // nothing to lock with. Changing it asks for the finger in the app itself, not in the page.
+  lock: {
+    get: () => ipcRenderer.invoke('bdx:lock-get'),
+    set: (on) => ipcRenderer.invoke('bdx:lock-set', !!on),
+  },
 });

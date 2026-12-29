@@ -1,0 +1,21 @@
+#!/bin/bash
+# Stand-in for fprintd-verify (test only): no reader is involved.
+[ -n "$BDX_STUB_LOG" ] && printf 'fprintd-verify %s\n' "$*" >> "$BDX_STUB_LOG"
+echo "Using device /net/reactivated/Fprint/Device/0"
+echo "Listing enrolled fingers:"
+echo " - #0: right-middle-finger"
+echo " - #1: right-index-finger"
+echo "Verify started!"
+echo "Verifying: right-middle-finger"
+case "${BDX_STUB_VERIFY:-match}" in
+  match) echo "Verify result: verify-match (done)"; exit 0;;
+  slow-match) /usr/bin/sleep 2; echo "Verify result: verify-match (done)"; exit 0;;
+  retry-then-match) echo "Verify result: verify-retry-scan (not done)"; echo "Verify result: verify-match (done)"; exit 0;;
+  no-match) echo "Verify result: verify-no-match (done)"; exit 1;;
+  match-but-failed) echo "Verify result: verify-match (done)"; exit 1;;
+  ok-without-match) echo "Verify result: verify-no-match (done)"; exit 0;;
+  silent-ok) exit 0;;
+  hang) exec /usr/bin/sleep 300;;
+  stubborn) trap '' TERM; while :; do /usr/bin/sleep 1; done;;
+  error) echo "failed to claim device: Device was already claimed" >&2; exit 1;;
+esac

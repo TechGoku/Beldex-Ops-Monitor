@@ -3,6 +3,7 @@
 const params = new URLSearchParams(location.search);
 const server = params.get('server') || '';
 const reason = params.get('reason') || '';
+const local = params.get('local') === '1'; // the monitor runs inside this app
 
 let origin = '';
 try {
@@ -10,7 +11,12 @@ try {
   if (u.protocol === 'https:' || u.protocol === 'http:') origin = u.origin;
 } catch { /* leave the generic text */ }
 
-if (origin) {
+if (local) {
+  // The app starts its own monitor again by itself and loads the dashboard when it is back:
+  // there is no address to show and nothing to retry by hand.
+  document.getElementById('what').textContent = 'The monitor on this computer stopped. The app is starting it again.';
+  document.getElementById('hint').textContent = 'Nothing is checked until it is running again. If it does not come back, quit the app from the tray icon and start it again.';
+} else if (origin) {
   document.getElementById('server').textContent = origin;
   const retry = document.getElementById('retry');
   retry.href = `${origin}/`;
@@ -27,7 +33,7 @@ const REASONS = [
 if (reason) {
   const el = document.getElementById('reason');
   const code = reason.replace(/^net::/, '');
-  const known = REASONS.find(([re]) => re.test(code));
-  el.textContent = known ? `${known[1]} (${code})` : code;
+  const known = local ? null : REASONS.find(([re]) => re.test(code));
+  el.textContent = known ? `${known[1]} (${code})` : local ? code.charAt(0).toUpperCase() + code.slice(1) : code;
   el.hidden = false;
 }

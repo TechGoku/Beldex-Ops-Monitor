@@ -40,6 +40,7 @@ Upgrading: replace the files and restart; data is migrated automatically. Things
 - Installer: running it again never replaces the admin password; without a terminal it stops with a clear message instead of answering its own questions with yes; `--email` and `--heartbeat` given on a later run are applied; an installed Docker is never reinstalled; a failed switch to local mode puts the previous setup back.
 - Agent installer: the new agent and settings are tested first and put in place only when the monitor accepts the test report, so a mistyped token no longer overwrites a working one.
 - Agent: local daemons are found on the testnet (29091) and devnet (39091) RPC ports as well as mainnet, so a testnet-only masternode host no longer raises a false "Local beldexd not responding"; one unexpected value no longer drops a whole section of the report; a clock change cannot stall reports.
+- Desktop app: a monitor address that redirects to another site opens in the browser instead of inside the app window; on macOS a start at login stays in the tray.
 - Desktop app: an address that redirects is saved as the address that really answered (alerts and tray status were silently lost before); "start at login" on Linux survives paths with special characters; a "Can't reach your monitor" page replaces the blank window.
 - The container check in the build workflow used a container name Docker refuses, so it had never run.
 
@@ -47,6 +48,9 @@ Upgrading: replace the files and restart; data is migrated automatically. Things
 - **Slack bot**: alerts with Acknowledge and Snooze buttons, and a slash command (`status`, `alerts`, `ack`, `pause [min]`, `resume`, `check`, `help`), next to the existing Slack-format webhook. A signed request is accepted once.
 - **Fingerprint and Face ID sign-in** (passkeys): Face ID, Touch ID, Android fingerprint or Windows Hello instead of typing the password, with an optional lock each time the app is opened. Needs the monitor on an `https://` address (or `localhost`).
 - **Encrypted full backup**: export and restore everything, including channel credentials and agent tokens, protected by a passphrase (AES-256-GCM with a scrypt-derived key). Sign-in passwords are not included. Restore can merge into a monitor or replace its setup.
+- **Standalone desktop mode**: the desktop app can run the monitor itself ("On this computer"), with nothing to host and no password, or connect to a monitor you host as before. Choose on first start or under **Monitor location…** in the tray menu. A standalone monitor answers its own computer only, so agents on other servers, phone pairing and Web Push need a hosted monitor.
+- **Linux `.deb`** next to the AppImage: needs no FUSE and adds a menu entry.
+- **Window lock on Linux**: "Require fingerprint to open" (with `fprintd`), from the tray menu or Settings → Sign-in and security, next to Touch ID on macOS.
 - **Android app** (`android/`): asks for your monitor's address on first start, opens it as an app with background notifications, and can lock with fingerprint or face. The published APK is a debug build for trying it; see `android/README.md` for a signed build.
 - Ring gauges for CPU load, memory, disk and uptime, and a status overview on the dashboard.
 - One-command server install with up-front checks, a non-interactive mode and a local trial mode; `deploy/update.sh` and `deploy/backup.sh`.

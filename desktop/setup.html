@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'">
   <meta name="color-scheme" content="light dark">
-  <title>Connect to your monitor</title>
+  <title>Monitor location</title>
   <style>
     :root {
       color-scheme: light dark;
@@ -17,6 +17,7 @@
       --accent: #0a7d1c;
       --accent-hover: #086c18;
       --accent-text: #ffffff;
+      --accent-tint: rgba(10, 125, 28, .1);
       --ring: rgba(10, 125, 28, .32);
       --error: #c4001a;
       --error-ring: rgba(196, 0, 26, .22);
@@ -24,6 +25,10 @@
       --warn-border: #f0cf7a;
       --warn-text: #5c4300;
       --warn-icon: #b06a00;
+      --info-bg: #eef3fb;
+      --info-border: #c5d5ee;
+      --info-text: #1f3a66;
+      --info-icon: #2f65c0;
       --shadow: 0 1px 2px rgba(0, 0, 0, .05);
     }
     @media (prefers-color-scheme: dark) {
@@ -37,6 +42,7 @@
         --accent: #30d158;
         --accent-hover: #4cd96d;
         --accent-text: #04210b;
+        --accent-tint: rgba(48, 209, 88, .16);
         --ring: rgba(48, 209, 88, .38);
         --error: #ff6961;
         --error-ring: rgba(255, 105, 97, .28);
@@ -44,6 +50,10 @@
         --warn-border: rgba(255, 159, 10, .42);
         --warn-text: #ffdca3;
         --warn-icon: #ffb340;
+        --info-bg: rgba(64, 156, 255, .13);
+        --info-border: rgba(64, 156, 255, .4);
+        --info-text: #cfe3ff;
+        --info-icon: #6eb1ff;
         --shadow: none;
       }
       img.app-icon { box-shadow: 0 0 0 1px rgba(255, 255, 255, .14), 0 6px 16px rgba(0, 0, 0, .4); }
@@ -59,15 +69,48 @@
       user-select: none;
       cursor: default;
     }
-    main { min-height: 100%; display: flex; flex-direction: column; padding: 36px 40px 28px; }
-    .app-icon { width: 64px; height: 64px; border-radius: 15px; box-shadow: 0 6px 16px rgba(0, 0, 0, .16), 0 0 0 .5px rgba(0, 0, 0, .12); }
-    h1 { font-size: 24px; line-height: 1.2; font-weight: 650; letter-spacing: -.02em; margin: 22px 0 8px; }
-    .lede { color: var(--text-2); margin: 0 0 26px; }
-    label[for="server"] { display: block; font-size: 13px; font-weight: 600; margin-bottom: 7px; }
+    main { min-height: 100%; display: flex; flex-direction: column; padding: 28px 36px 24px; }
+    .app-icon { width: 52px; height: 52px; border-radius: 12px; box-shadow: 0 6px 16px rgba(0, 0, 0, .16), 0 0 0 .5px rgba(0, 0, 0, .12); }
+    h1 { font-size: 24px; line-height: 1.2; font-weight: 650; letter-spacing: -.02em; margin: 16px 0 6px; }
+    .lede { color: var(--text-2); margin: 0 0 18px; }
+
+    fieldset { border: 0; margin: 0; padding: 0; min-width: 0; display: grid; gap: 10px; }
+    legend { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+    .choice {
+      border: 1px solid var(--border); border-radius: 14px; background: var(--field); box-shadow: var(--shadow);
+      transition: border-color .15s ease, box-shadow .15s ease;
+    }
+    .choice:hover { border-color: var(--border-strong); }
+    .choice.selected { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+    .choice:has(.choice-head input:focus-visible) { border-color: var(--accent); box-shadow: 0 0 0 4px var(--ring); }
+    .choice-head { display: flex; gap: 13px; align-items: center; padding: 13px 16px; cursor: pointer; }
+    .choice-head input { position: absolute; opacity: 0; width: 1px; height: 1px; pointer-events: none; }
+    .choice-icon {
+      flex: none; width: 38px; height: 38px; border-radius: 10px; display: grid; place-items: center;
+      background: var(--accent-tint); color: var(--accent);
+    }
+    .choice-icon svg { width: 22px; height: 22px; }
+    .choice-text { flex: 1; min-width: 0; }
+    .choice-title { display: block; font-weight: 600; }
+    .choice-sub { display: block; font-size: 13px; line-height: 1.4; color: var(--text-2); }
+    .mark {
+      flex: none; width: 20px; height: 20px; border-radius: 50%; border: 1.5px solid var(--border-strong); display: grid; place-items: center;
+      transition: background-color .15s ease, border-color .15s ease;
+    }
+    .choice.selected .mark { border-color: var(--accent); background: var(--accent); }
+    .choice.selected .mark::after { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--accent-text); }
+    .choice-body { padding: 2px 16px 16px; }
+
+    .facts { margin: 0 0 12px; padding: 0; list-style: none; display: grid; gap: 5px; font-size: 13px; line-height: 1.42; color: var(--text-2); }
+    .facts li { position: relative; padding-left: 14px; }
+    .facts li::before { content: ""; position: absolute; left: 1px; top: .6em; width: 5px; height: 5px; border-radius: 50%; background: currentColor; opacity: .55; }
+    .note { margin: 10px 0 0; font-size: 13px; line-height: 1.42; color: var(--text-2); }
+
+    label.lbl { display: block; font-size: 13px; font-weight: 600; margin-bottom: 7px; }
     input[type="text"] {
       width: 100%; height: 44px; padding: 0 14px; border-radius: 12px;
-      border: 1px solid var(--border); background: var(--field); color: var(--text);
-      font: inherit; box-shadow: var(--shadow); user-select: text; cursor: text;
+      border: 1px solid var(--border); background: var(--bg); color: var(--text);
+      font: inherit; user-select: text; cursor: text;
       transition: border-color .15s ease, box-shadow .15s ease;
     }
     input[type="text"]::placeholder { color: var(--text-2); opacity: .75; }
@@ -81,20 +124,25 @@
     .message svg { flex: none; width: 16px; height: 16px; margin-top: 1px; }
 
     .notice {
-      display: flex; gap: 12px; margin-top: 16px; padding: 14px 16px; border-radius: 12px;
+      display: flex; gap: 12px; margin-top: 12px; padding: 12px 14px; border-radius: 12px;
       background: var(--warn-bg); border: 1px solid var(--warn-border); color: var(--warn-text);
       font-size: 13px; line-height: 1.45;
     }
     .notice > svg { flex: none; width: 20px; height: 20px; color: var(--warn-icon); margin-top: 1px; }
     .notice h2 { font-size: 14px; font-weight: 650; margin: 0 0 4px; }
     .notice p { margin: 0; }
+    .notice p + p { margin-top: 6px; }
     .notice .host { font-weight: 600; overflow-wrap: anywhere; user-select: text; }
-    .check { display: flex; gap: 9px; align-items: center; margin-top: 12px; font-weight: 600; cursor: pointer; }
-    .check input { flex: none; width: 18px; height: 18px; margin: 0; accent-color: var(--warn-icon); cursor: pointer; border-radius: 5px; }
+    .notice.info { background: var(--info-bg); border-color: var(--info-border); color: var(--info-text); }
+    .notice.info > svg { color: var(--info-icon); }
+    .check { display: flex; gap: 9px; align-items: center; font-weight: 600; cursor: pointer; }
+    .notice .check { margin-top: 12px; }
+    .check input { flex: none; width: 18px; height: 18px; margin: 0; accent-color: var(--accent); cursor: pointer; border-radius: 5px; }
+    .notice .check input { accent-color: var(--warn-icon); }
     .check input:focus-visible { outline: 3px solid var(--ring); outline-offset: 2px; }
 
     button {
-      position: relative; margin-top: 20px; width: 100%; height: 44px; padding: 0 16px; border: 0; border-radius: 12px;
+      position: relative; margin-top: 18px; width: 100%; height: 44px; padding: 0 16px; border: 0; border-radius: 12px;
       background: var(--accent); color: var(--accent-text); font: inherit; font-weight: 600; cursor: pointer;
       transition: background-color .15s ease, opacity .15s ease, transform .08s ease;
     }
@@ -109,7 +157,7 @@
     }
     @keyframes spin { to { transform: rotate(360deg); } }
 
-    .hint { margin: auto 0 0; padding-top: 24px; font-size: 12.5px; line-height: 1.45; color: var(--text-2); text-align: center; }
+    .hint { margin: auto 0 0; padding-top: 20px; font-size: 12.5px; line-height: 1.45; color: var(--text-2); text-align: center; }
     [hidden] { display: none !important; }
     @media (prefers-reduced-motion: reduce) {
       * { transition: none !important; }
@@ -119,25 +167,75 @@
 </head>
 <body>
   <main>
-    <img class="app-icon" src="icons/icon-512.png" alt="" width="64" height="64">
-    <h1>Connect to your monitor</h1>
-    <p class="lede">Enter the address of your Beldex Ops Monitor. You sign in on the next screen.</p>
+    <img class="app-icon" src="icons/icon-512.png" alt="" width="52" height="52">
+    <h1 id="title">Where should your monitor run?</h1>
+    <p class="lede">The monitor checks your nodes and raises the alerts. This app can do that itself, or show a monitor you run on a server.</p>
     <form id="f" novalidate>
-      <label for="server">Monitor address</label>
-      <input id="server" type="text" inputmode="url" placeholder="https://monitor.example.com" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="err" autofocus>
-      <div class="message" id="err" role="alert" hidden>
-        <svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="7" stroke="currentColor" stroke-width="1.5"/><path d="M8 4.5v4.2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><circle cx="8" cy="11.3" r=".95" fill="currentColor"/></svg>
-        <span id="err-text"></span>
-      </div>
-      <div class="notice" id="http-warning" role="group" aria-labelledby="http-title" hidden>
-        <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M10 2.6 18.2 16.5a.6.6 0 0 1-.52.9H2.32a.6.6 0 0 1-.52-.9L10 2.6Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M10 8v4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><circle cx="10" cy="14.4" r=".95" fill="currentColor"/></svg>
-        <div>
-          <h2 id="http-title">This connection is not encrypted</h2>
-          <p><span class="host" id="http-host"></span> uses plain HTTP. Your admin password and everything you view would cross the network unprotected, where others can read or change it. Use the monitor's <b>https://</b> address if it has one.</p>
-          <label class="check"><input type="checkbox" id="http-ok"> Connect anyway — I understand the risk</label>
+      <fieldset>
+        <legend>Where the monitor runs</legend>
+
+        <div class="choice" id="choice-local">
+          <label class="choice-head" for="mode-local">
+            <input type="radio" name="mode" id="mode-local" value="local" aria-describedby="local-sub">
+            <span class="choice-icon"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="3" y="4.5" width="18" height="12" rx="2" stroke="currentColor" stroke-width="1.7"/><path d="M8.5 20h7M12 16.5V20" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg></span>
+            <span class="choice-text">
+              <span class="choice-title">On this computer</span>
+              <span class="choice-sub" id="local-sub">Nothing to host: this app does the monitoring.</span>
+            </span>
+            <span class="mark" aria-hidden="true"></span>
+          </label>
+          <div class="choice-body" id="local-body" hidden>
+            <ul class="facts">
+              <li>Checks run while this app is running. Closing the window keeps it going in the tray.</li>
+              <li>Servers elsewhere cannot send agent reports to it.</li>
+              <li>Alerts on your phone go through Slack, Telegram, ntfy or a webhook, not Web Push.</li>
+            </ul>
+            <label class="check"><input type="checkbox" id="autostart" checked> Start at login</label>
+            <p class="note" id="local-kept" hidden>The monitor you ran on this computer before is still here and continues where it stopped.</p>
+            <div class="message" id="local-err" role="alert" hidden>
+              <svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="7" stroke="currentColor" stroke-width="1.5"/><path d="M8 4.5v4.2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><circle cx="8" cy="11.3" r=".95" fill="currentColor"/></svg>
+              <span id="local-err-text"></span>
+            </div>
+          </div>
         </div>
-      </div>
-      <button id="go" type="submit">Connect</button>
+
+        <div class="choice" id="choice-remote">
+          <label class="choice-head" for="mode-remote">
+            <input type="radio" name="mode" id="mode-remote" value="remote" aria-describedby="remote-sub">
+            <span class="choice-icon"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="3.5" y="4" width="17" height="6.5" rx="1.8" stroke="currentColor" stroke-width="1.7"/><rect x="3.5" y="13.5" width="17" height="6.5" rx="1.8" stroke="currentColor" stroke-width="1.7"/><circle cx="7.3" cy="7.25" r="1" fill="currentColor"/><circle cx="7.3" cy="16.75" r="1" fill="currentColor"/></svg></span>
+            <span class="choice-text">
+              <span class="choice-title">On a server I host</span>
+              <span class="choice-sub" id="remote-sub">Connect to a monitor that runs around the clock.</span>
+            </span>
+            <span class="mark" aria-hidden="true"></span>
+          </label>
+          <div class="choice-body" id="remote-body" hidden>
+            <label class="lbl" for="server">Monitor address</label>
+            <input id="server" type="text" inputmode="url" placeholder="https://monitor.example.com" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="err">
+            <div class="message" id="err" role="alert" hidden>
+              <svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="7" stroke="currentColor" stroke-width="1.5"/><path d="M8 4.5v4.2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><circle cx="8" cy="11.3" r=".95" fill="currentColor"/></svg>
+              <span id="err-text"></span>
+            </div>
+            <div class="notice" id="http-warning" role="group" aria-labelledby="http-title" hidden>
+              <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M10 2.6 18.2 16.5a.6.6 0 0 1-.52.9H2.32a.6.6 0 0 1-.52-.9L10 2.6Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M10 8v4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><circle cx="10" cy="14.4" r=".95" fill="currentColor"/></svg>
+              <div>
+                <h2 id="http-title">This connection is not encrypted</h2>
+                <p><span class="host" id="http-host"></span> uses plain HTTP. Your admin password and everything you view would cross the network unprotected, where others can read or change it. Use the monitor's <b>https://</b> address if it has one.</p>
+                <label class="check"><input type="checkbox" id="http-ok"> Connect anyway — I understand the risk</label>
+              </div>
+            </div>
+            <div class="notice info" id="leave-local" role="group" aria-labelledby="leave-title" hidden>
+              <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><circle cx="10" cy="10" r="8" stroke="currentColor" stroke-width="1.5"/><path d="M10 9.2v4.6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><circle cx="10" cy="6.4" r=".95" fill="currentColor"/></svg>
+              <div>
+                <h2 id="leave-title">The monitor on this computer is kept</h2>
+                <p>It stops checking, but its nodes, settings and history stay on this computer and are used again if you switch back.</p>
+                <p>To take your setup to the server, first save a backup here under <b>Settings → Backup and restore</b>, then restore it there.</p>
+              </div>
+            </div>
+          </div>
+        </div>
+      </fieldset>
+      <button id="go" type="submit" disabled>Continue</button>
     </form>
     <p class="hint" id="hint">Alerts arrive as desktop notifications, and the tray icon turns orange or red when something needs attention — even with this window closed.</p>
   </main>

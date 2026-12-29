@@ -48,10 +48,10 @@
   <main>
     <img src="icons/icon-512.png" alt="" width="72" height="72">
     <h1>Can't reach your monitor</h1>
-    <p>No connection to <span class="server" id="server">the monitor</span>. Trying again every 15 seconds.</p>
+    <p id="what">No connection to <span class="server" id="server">the monitor</span>. Trying again every 15 seconds.</p>
     <p class="reason" id="reason" hidden></p>
     <div><a class="button" id="retry" href="#" hidden>Try again now</a></div>
-    <p class="hint">Alerts cannot reach this computer until the connection is back. To use another address, choose <b>Change server…</b> from the tray icon.</p>
+    <p class="hint" id="hint">Alerts cannot reach this computer until the connection is back. To use another address, choose <b>Monitor location…</b> from the tray icon.</p>
   </main>
   <script src="offline.js"></script>
 </body>

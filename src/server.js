@@ -37,6 +37,8 @@ const SECURITY_HEADERS = {
   'x-frame-options': 'DENY',
 };
 
+const LOCAL_HOST = /^(localhost|127\.0\.0\.1|\[::1\])(:\d{1,5})?$/i;
+
 class HttpError extends Error {
   constructor(status, message) { super(message); this.status = status; }
 }
@@ -376,7 +378,9 @@ export function createApp(opts = {}) {
   const log = opts.log || console;
   const store = new Store(cfg.dataDir);
   const notifier = new Notifier(store, {
-    publicUrl: cfg.publicUrl, vapidSubject: cfg.vapidSubject, log, pushAgent: opts.pushAgent || null,
+    // A standalone monitor's address opens only inside the desktop app on its own computer: a link to it
+    // in a chat message would lead nowhere, so those messages carry none.
+    publicUrl: cfg.standalone ? '' : cfg.publicUrl, vapidSubject: cfg.vapidSubject, log, pushAgent: opts.pushAgent || null,
     telegramBase: opts.telegramBase, slackBase: opts.slackBase, slackHooksBase: opts.slackHooksBase,
   });
   notifier.init();
@@ -853,7 +857,8 @@ export function createApp(opts = {}) {
         throw new HttpError(401, 'This pairing code is invalid or expired — create a new one on your desktop');
       }
       const sess = auth.issue();
-      store.addEvent({ type: 'system', targetId: SYSTEM_ID, targetName: 'Monitor', severity: 'info', message: `New device signed in with a pairing code (${String(req.headers['user-agent'] || '').slice(0, 80)})` });
+      // The desktop app signs its own window in this way at every start: not worth an event each time.
+      if (!cfg.standalone) store.addEvent({ type: 'system', targetId: SYSTEM_ID, targetName: 'Monitor', severity: 'info', message: `New device signed in with a pairing code (${String(req.headers['user-agent'] || '').slice(0, 80)})` });
       return send(res, 200, { ok: true }, { 'set-cookie': auth.cookieHeader(sess.value, sess.maxAge) });
     }
 
@@ -1209,6 +1214,9 @@ export function createApp(opts = {}) {
   }
 
   async function handle(req, res) {
+    // The desktop app's built-in monitor answers its own computer only. A web page elsewhere can still
+    // reach 127.0.0.1 by pointing a name of its own there (DNS rebinding); the Host header gives that away.
+    if (cfg.standalone && !LOCAL_HOST.test(String(req.headers.host || ''))) return send(res, 421, 'This monitor only answers on localhost');
     let pathname;
     try {
       pathname = new URL(req.url, 'http://x').pathname;

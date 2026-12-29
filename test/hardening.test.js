@@ -520,6 +520,25 @@ test('a host process can sign its own window in with a pairing code, and says wh
   assert.equal((await (await fetch(`${hosted.base}/api/state`, { headers: hosted.headers })).json()).standalone, false);
 });
 
+test('a standalone monitor answers only when it is addressed as this computer', async () => {
+  const { app, port, headers } = await startApp({ standalone: true, publicUrl: 'http://localhost:1' });
+  const get = (host, path = '/api/session') => new Promise((resolve, reject) => {
+    http.get({ host: '127.0.0.1', port, path, headers: { host } }, (res) => { res.resume(); res.on('end', () => resolve(res.statusCode)); }).on('error', reject);
+  });
+  for (const host of [`localhost:${port}`, `127.0.0.1:${port}`, `[::1]:${port}`, 'LOCALHOST']) assert.equal(await get(host), 200, host);
+  // A page on another site that points its own name at 127.0.0.1 still sends its own name here.
+  for (const host of ['evil.example', `evil.example:${port}`, `localhost.evil.example:${port}`, `127.0.0.1.evil.example`]) assert.equal(await get(host), 421, host);
+  assert.equal(await get('evil.example', '/healthz'), 421);
+  // Its address opens only inside the app, so messages to chats carry no link to it.
+  assert.equal(app.notifier.absUrl('#/alerts'), null);
+  // The app's own sign-ins are not logged as new devices.
+  const before = app.store.events.length;
+  const r = await fetch(`http://127.0.0.1:${port}/api/pair/redeem`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-bdxmon': '1' }, body: JSON.stringify({ code: app.pair().code }) });
+  assert.equal(r.status, 200);
+  assert.equal(app.store.events.length, before);
+  assert.ok(headers.cookie);
+});
+
 // ---------------------------------------------------------------- live streams and clients that go away
 
 test('a live stream that is signed out while its client has stopped reading does not take the server down', async () => {

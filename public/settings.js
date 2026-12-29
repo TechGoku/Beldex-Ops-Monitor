@@ -142,7 +142,8 @@ function navList(cur) {
       rowNav({ href: '#/settings/appearance', ico: 'sun', color: 'indigo', title: 'Appearance', value: { auto: 'Automatic', light: 'Light', dark: 'Dark' }[getTheme()], current: is('appearance') }),
       rowNav({ href: '#/settings/backup', ico: 'download', color: 'blue', title: 'Backup and restore', current: is('backup') }),
       rowNav({ href: '#/setup', ico: 'check-circle', color: 'orange', title: 'Setup guide', value: `${st.done} of ${st.total}` }))),
-    el('div', { class: 'sec' }, group(el('button', { type: 'button', class: 'row tap signout', onclick: act(signOut) }, 'Sign out')),
+    // The desktop app's own monitor has no sign-in to leave: the app would only sign its window in again.
+    el('div', { class: 'sec' }, d.standalone ? null : group(el('button', { type: 'button', class: 'row tap signout', onclick: act(signOut) }, 'Sign out')),
       foot(`Beldex Ops Monitor ${txt(d.version, '')}${d.lastCycle?.at ? ` · last check cycle ${ago(d.lastCycle.at)} (${num(d.lastCycle.ms)} ms)` : ''}`)));
   return nav;
 }
@@ -564,6 +565,16 @@ function securityPane() {
   const cur = el('input', { type: 'password', autocomplete: 'current-password' });
   const next = el('input', { type: 'password', autocomplete: 'new-password', minlength: 10 });
   const keys = S.session.passkeysAvailable === true;
+  // Inside the desktop app's own monitor there is no password to know or change: the app signs its window in.
+  if (S.data.standalone) {
+    return [
+      section('Sign-in', group(el('div', { class: 'row' }, glyph('info', { size: 20 }), el('div', { class: 'grow' },
+        el('div', { class: 't' }, 'No password needed'),
+        el('div', { class: 's' }, 'This monitor runs inside the desktop app and answers this computer only. The app signs its own window in.')))),
+      foot('To keep other people at this computer out, lock the window below. To reach a monitor from your phone or other computers, host one and move your setup there with Backup and restore.')),
+      desktopLockGroup(),
+    ];
+  }
   return [
     passkeyGroup(),
     desktopLockGroup(),

@@ -31,7 +31,15 @@ async function ports() {
   await new Promise((r) => spare.listen(0, '127.0.0.1', r));
   const closed = spare.address().port;
   await new Promise((r) => spare.close(r));
-  return { open: server.address().port, closed, count: () => connections };
+  // The listening side hears of a connection a moment after the connecting side does, and later still on a
+  // busy machine: give the count time to reach what is expected before comparing. When nothing more is
+  // expected, a short pause lets a straggler show itself.
+  const count = async (expected) => {
+    for (let i = 0; i < 400 && connections < expected; i++) await sleep(5);
+    await sleep(15);
+    return connections;
+  };
+  return { open: server.address().port, closed, count };
 }
 
 /** What beldexd says about one healthy, active node whose ports are `storage` and `quorumnet` on this machine. */
@@ -224,7 +232,7 @@ test('port tests with 20 nodes: a few at a time, nothing new inside the window, 
 
   // Before: all 40 connections were opened at once, on every cycle.
   await engine.runCycle();
-  assert.equal(tcp.count(), opened(2 * N - 1), 'every node tested once (one port of one node is closed)');
+  assert.equal(await tcp.count(opened(2 * N - 1)), total, 'every node tested once (one port of one node is closed)');
   assert.ok(seen.most <= 2 * PROBE_NODES_AT_ONCE, `at most ${PROBE_NODES_AT_ONCE} nodes at a time, got ${seen.most} connections at once`);
   assert.ok(seen.most > 2, 'but not one after the other either');
   assert.deepEqual([...seen.timeouts], [4000]);
@@ -232,7 +240,7 @@ test('port tests with 20 nodes: a few at a time, nothing new inside the window, 
 
   // The failure is new, so that node (and only that one) is tested once more; then the alert is raised.
   await engine.runCycle();
-  assert.equal(tcp.count(), opened(1), 'node 0\'s open port (its closed one refuses)');
+  assert.equal(await tcp.count(opened(1)), total, 'node 0\'s open port (its closed one refuses)');
   assert.deepEqual(fired(), ['mn0:port-quorumnet']);
   const alert = store.alerts['mn0:port-quorumnet'];
   assert.match(alert.message, new RegExp(`^Quorumnet port 127\\.0\\.0\\.1:${tcp.closed} not reachable from monitor`));
@@ -242,18 +250,18 @@ test('port tests with 20 nodes: a few at a time, nothing new inside the window, 
     const before = alert.lastSeen;
     await sleep(5);
     await engine.runCycle();
-    assert.equal(tcp.count(), opened(0), `cycle ${i + 3}`);
+    assert.equal(await tcp.count(opened(0)), total, `cycle ${i + 3}`);
     assert.deepEqual([withPorts(), fired(), store.alerts['mn0:port-quorumnet'] === alert, alert.lastSeen > before], [N, ['mn0:port-quorumnet'], true, true]);
   }
   assert.deepEqual(store.events.filter((e) => e.type === 'resolve'), []);
 
   // "Check now" on one node tests that node, whenever it was last tested...
   const result = await engine.checkTarget('mn7');
-  assert.deepEqual([tcp.count(), result.data.ports.map((p) => p.ok)], [opened(2), [true, true]]);
+  assert.deepEqual([await tcp.count(opened(2)), result.data.ports.map((p) => p.ok)], [total, [true, true]]);
   // ...and when it is asked for many nodes at once, they still take their turn.
   seen.most = 0;
   await Promise.all(Array.from({ length: 12 }, (_, i) => engine.checkTarget(`mn${i + 1}`)));
-  assert.equal(tcp.count(), opened(24));
+  assert.equal(await tcp.count(opened(24)), total);
   assert.ok(seen.most <= 2 * PROBE_NODES_AT_ONCE && seen.most > 2, `${seen.most} connections at once`);
   // A restart tests nobody: the results were saved with the rest of the state.
   assert.equal(store.flushAll(), true);
@@ -262,22 +270,22 @@ test('port tests with 20 nodes: a few at a time, nothing new inside the window, 
   assert.equal(reloaded.runtime.tracks.mn3.ports.results.length, 2);
   const restarted = new Engine(reloaded, new Notifier(reloaded, { log: quiet }), { log: quiet, tcpProbe: watched });
   await restarted.runCycle();
-  assert.equal(tcp.count(), opened(0));
+  assert.equal(await tcp.count(opened(0)), total);
   assert.ok(reloaded.alerts['mn0:port-quorumnet'], 'and the alert is still open there');
 
   // Once the window has passed, every node is tested again: still a few at a time, and the known failure is not confirmed twice.
   for (const t of Object.values(store.runtime.tracks)) if (t.ports) t.ports.at -= 5 * MIN;
   seen.most = 0;
   await engine.runCycle();
-  assert.equal(tcp.count(), opened(2 * N - 1));
+  assert.equal(await tcp.count(opened(2 * N - 1)), total);
   assert.ok(seen.most <= 2 * PROBE_NODES_AT_ONCE && seen.most > 2, `${seen.most} connections at once`);
   await engine.runCycle();
-  assert.equal(tcp.count(), opened(0));
+  assert.equal(await tcp.count(opened(0)), total);
   assert.deepEqual(fired(), ['mn0:port-quorumnet']);
 
   // The port comes back (the node now announces a port that is open): seen at the next check, and the alert clears.
   states[0] = nodeState(0, tcp.open, tcp.open);
   await engine.runCycle();
-  assert.equal(tcp.count(), opened(2));
+  assert.equal(await tcp.count(opened(2)), total);
   assert.deepEqual([store.alerts['mn0:port-quorumnet'], store.events.filter((e) => e.type === 'resolve').map((e) => e.alertId)], [undefined, ['mn0:port-quorumnet']]);
 });

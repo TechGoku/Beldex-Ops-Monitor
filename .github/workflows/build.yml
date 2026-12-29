@@ -103,7 +103,8 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
-            target: --linux AppImage
+            # The .deb needs no FUSE; the AppImage needs FUSE 2 or --appimage-extract-and-run.
+            target: --linux AppImage deb
           - os: windows-latest
             target: --win nsis
           - os: macos-latest
@@ -122,7 +123,7 @@ jobs:
           cache: npm
           cache-dependency-path: desktop/package-lock.json
       - run: npm ci
-      # What ships: the packaged app has no runtime dependencies, so this must stay clean.
+      # What ships: the app bundles the monitor's one runtime dependency (web-push), so this must stay clean.
       - name: Audit what ships in the app
         run: npm audit --omit=dev --audit-level=high
       # Build tooling (electron-builder and friends) is reported but does not fail the build:

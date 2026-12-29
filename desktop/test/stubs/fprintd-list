@@ -1,0 +1,9 @@
+#!/bin/bash
+# Stand-in for fprintd-list (test only). Output copied from fprintd 1.94.3 on Ubuntu 24.04.
+[ -n "$BDX_STUB_LOG" ] && printf 'fprintd-list %s\n' "$*" >> "$BDX_STUB_LOG"
+case "${BDX_STUB_LIST:-two}" in
+  two) printf 'found 1 devices\nDevice at /net/reactivated/Fprint/Device/0\nUsing device /net/reactivated/Fprint/Device/0\nFingerprints for user %s on Stand-in Sensor (press):\n - #0: right-middle-finger\n - #1: right-index-finger\n' "$1";;
+  none) printf 'found 1 devices\nDevice at /net/reactivated/Fprint/Device/0\nUsing device /net/reactivated/Fprint/Device/0\nUser %s has no fingers enrolled for Stand-in Sensor.\n' "$1";;
+  nodevice) echo 'No devices available'; exit 1;;
+  hang) exec /usr/bin/sleep 300;;
+esac
